@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# local-voice-say — speak in Siri's voice (Piper southern English female).
+# local-voice-say — speak in Ruby's natural young-adult voice (Piper Cori).
 # Usage: local-voice-say "Opening dolphin!"
 # Thin wrapper over local-voice-tts; synthesis is sub-second so no cache,
 # no background generation, no fallback chain.

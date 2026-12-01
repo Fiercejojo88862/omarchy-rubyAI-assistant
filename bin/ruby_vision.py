@@ -232,6 +232,7 @@ def ask_vision(prompt: str, image_path: Path) -> tuple[str | None, str | None]:
     ]
     # First try the GPU. If the card is busy or too small, Ollama returns 500
     # with a CUDA OOM; retry on CPU rather than failing screen inspection.
+    _vb = (os.environ.get("RUBY_OLLAMA_BASE_URL") or "http://127.0.0.1:11435").rstrip("/")
     for attempt, options in enumerate((
         {"temperature": 0.3, "num_predict": 300},
         {"temperature": 0.3, "num_predict": 300, "num_gpu": 0},
@@ -245,7 +246,7 @@ def ask_vision(prompt: str, image_path: Path) -> tuple[str | None, str | None]:
         }
         try:
             req = urllib.request.Request(
-                "http://127.0.0.1:11434/api/chat",
+                _vb + "/api/chat",
                 data=json.dumps(payload).encode("utf-8"),
                 headers={"Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=40 if attempt == 0 else 150) as resp:

@@ -43,6 +43,14 @@ CASES = [
     ("next song", [("HANDLER\tmedia",)]),
     ("brightness 40", [("HANDLER\tdisplay", "HANDLER\tdevice", "LLM\tqwen2.5:3b")]),
     ("hi", [("HANDLER\tconversational",)]),
+    ("what song is this", [("HANDLER\tshazam",)]),
+    ("shazam this", [("HANDLER\tshazam",)]),
+    # Affection layer (pet-name talk goes to her AI persona, not canned chit-chat).
+    ("what's up babe", [("HANDLER\taffection",)]),
+    ("hey baby", [("HANDLER\taffection",)]),
+    ("I love you sweetie", [("HANDLER\taffection",)]),
+    ("thanks babe", [("HANDLER\taffection",)]),
+    ("open firefox babe", [("LAUNCH\tfirefox",)]),
 ]
 
 
@@ -60,6 +68,10 @@ def run_case(cmd: str) -> str:
         os.makedirs(os.path.join(fake_home, ".local", "bin"), exist_ok=True)
         os.makedirs(os.path.join(fake_home, ".local", "state", "voice-assistant"), exist_ok=True)
         os.makedirs(os.path.join(fake_home, ".config", "voice-assistant"), exist_ok=True)
+        # Exercise the configured loving persona (pet-name replies are gated on it).
+        with open(os.path.join(fake_home, ".config", "voice-assistant", "persona.conf"),
+                  "w", encoding="utf-8") as f:
+            f.write("AFFECTION=loving\n")
         # Symlink executables used by resolution paths.
         src_bin = Path.home() / ".local" / "bin"
         dst_bin = Path(fake_home) / ".local" / "bin"

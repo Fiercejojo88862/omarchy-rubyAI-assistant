@@ -14,6 +14,7 @@ Press **Insert** to talk (push-to-talk), or say **“Hey Ruby”** for hands-fre
 ### Voice & interaction
 - **Push-to-talk (PTT):** `Insert` toggle to record/send (`local-voice`).
 - **Wake word:** optional “Hey Ruby” listener (`local-voice-wake`) with configurable phrases/timing, wake acknowledgment sound, and ~300ms listen gate after wake.
+  Every chunk must clear four gates before Ruby reacts: **audio energy** (`WAKE_MIN_RMS`), a **wake phrase anchored to the start** of the utterance, **whisper token confidence** (`WAKE_MIN_CONF`), and a **cooldown** — and nothing is listened to while she is speaking (`WAKE_SKIP_DURING_TTS`), so she can no longer trigger on her own voice, music, or room noise. The wake pass runs with **no ASR prompt** (whisper echoes prompts on non-speech audio, which used to fire her with “open close launch search…”). Inspect any recording with `local-voice-wake test <file.wav>`; accepted hits and near misses are logged to `$XDG_RUNTIME_DIR/voice-assistant/wake.log`.
 - **Local speech pipeline:** Whisper (`whisper-cli`) for STT and Piper for offline TTS (customizable voice/timing in `voice.conf` / Ruby Engine).
 - **Shared audio state machine:** `idle`, `wake`, `listening`, `thinking`, `speaking`, `barging` across voice components.
 - **Barge-in (optional):** interrupt TTS when you speak, flush playback queue (best-effort), and return to listening (`ruby-bargein-monitor`, `BARGE_IN` toggle).
@@ -60,13 +61,13 @@ Press **Insert** to talk (push-to-talk), or say **“Hey Ruby”** for hands-fre
 - **UI/apps:** `bin/ruby-engine`, `applications/ruby-engine.desktop`
 - **Configs/templates:** `config/*.conf.example` (persona, voice, wake, cloud, weather, calendar, translate, watcher, integrations)
 - **Bindings & install:** `hypr/bindings-voice.lua`, `install.sh`
-- **Tests:** `tests/golden.txt`, `tests/smoke_test.py`
+- **Tests:** `tests/golden.txt`, `tests/smoke_test.py`, `tests/wake_gate_test.sh`
 
 ## Install
 
 ```bash
-git clone https://github.com/Fiercejojo88862/omarchy-siri.git ~/omarchy-siri
-cd ~/omarchy-siri
+git clone https://github.com/Fiercejojo88862/omarchy-siri.git ~/Documents/Ruby\ AI
+cd ~/Documents/Ruby\ AI
 ./install.sh
 ```
 
@@ -95,6 +96,25 @@ The installer is all-in-one and safe to re-run. It:
 
 Requirements handled by the installer: Hyprland (0.56+), PipeWire, Python 3.10+, `whisper-cli`, Piper + voices, and Ollama.  
 Optional depending on features: `grim`/vision model for screen inspection, `hypruse` for computer-use actions, `songrec` for Shazam fallback, Docker/Canvas/calendar integrations, PipeWire AEC components for best barge-in results.
+
+## Ephemeral Ollama (start-ruby.sh)
+
+Ruby AI runs on a throwaway Ollama container instead of a long-running host server:
+
+```bash
+start-ruby.sh --test        # one-shot LLM test against ruby-inkling, then tear down
+start-ruby.sh "<prompt>"   # start ephemeral ollama, run Ruby AI turn, tear down
+```
+
+The wrapper:
+- removes any stale `ruby-ollama-temp` container,
+- runs `ollama/ollama` with `--rm` on `127.0.0.1:11435:11434` (host `11435` → container `11434`, avoiding the host-ollama port `11434` conflict),
+- mounts a persistent weights cache (`~/.cache/ruby-ollama:/root/.ollama`) so GGUF weights persist across runs,
+- waits until `http://127.0.0.1:11435/api/tags` is ready,
+- builds the custom model `ruby-inkling` from `ruby-inkling.Modelfile` (`FROM hf.co/unsloth/Inkling-2-Mini-GGUF:UD-IQ2_XXS`, `PARAMETER num_predict 150`, `PARAMETER temperature 0.7`, system prompt: plain spoken replies, ≤2 sentences, no markdown/asterisks/bullets/emojis),
+- starts Ruby AI and tears the container down via a shell trap (`EXIT INT TERM`) → `docker stop ruby-ollama-temp`.
+
+Ruby's LLM config points at `http://127.0.0.1:11435` with local model `ruby-inkling` and `reasoning_effort` low.
 
 ## Configuration
 
@@ -189,10 +209,13 @@ hold up the voice request. Unsafe sandbox-bypass flags are opt-in with
 ## Usage highlights
 
 - **PTT:** bind/toggle `local-voice toggle` (e.g. `Insert`) in Hyprland bindings.
-- **Wake word:** start/enable `local-voice-wake` (and optional autostart) for “Hey Ruby”.
+- **Wake word:** start/enable `local-voice-wake` (and optional autostart) for “Hey Ruby”. Uses overlapping 1.5s windows (0.7s hop) and fast `base.en` STT for a ~1s reaction; say the command in the same breath (“Hey Ruby, what time is it”) to skip the separate command-recording wait. Tune `WAKE_CHUNK_SECONDS` / `WAKE_OVERLAP_SECONDS` / `WAKE_COMMAND_MODEL` in `wake.conf`.
 - **Vision screen inspection:** ask “what do you see”, “read what’s on my screen”, or “help me with this error” (requires `grim` and a configured vision model; capture is skipped when locked/password-focused).
 - **Memory:** “take a note…”, “log car/gym/money/school…”, “show my notes/logs”, and natural recall/summary queries.
 - **Watcher:** configure and enable `ruby-watcher.service` for proactive alerts/briefs.
+- **Voice:** natural young-adult British female (Piper Cori), matched to Ruby's image without artificial pitch shifting. Tune `VOICE_MODEL`/`RATE`/`ENERGY`/`LIFT` in `~/.config/voice-assistant/voice.conf`; keep `LIFT=1.0` to avoid a chipmunk sound. `ruby-voice-restore` reverts to the original voice.
+- **Song ID:** “what song is this” / “shazam this” records from the playing sink (clean audio) and the mic at the same time, sends only fingerprints to Shazam, and replies in ~12 seconds. Diagnostics: `/run/user/$UID/voice-assistant/shazam.log`.
+- **Affection:** with `AFFECTION=loving` (or `warm`) in `persona.conf`, pet-name talk like “what’s up babe”, “hey baby”, “I love you sweetie” and “thanks babe” gets a fresh reply from the local AI in her tone — not a canned greeting. She skips “Sir” on these replies, rotates the emotional angle, falls back to a warm line if Ollama/cloud is unavailable, and still treats “open firefox babe” as a command. Set `AFFECTION=none` to disable.
 
 ## Testing
 
@@ -202,6 +225,12 @@ hold up the voice request. Unsafe sandbox-bypass flags are opt-in with
 
 # Stage 1b+ regression smoke tests (canonical voice commands, rehearsal)
 python3 tests/smoke_test.py
+
+# Wake-gate regression tests (phrase anchoring, prompt fragments, energy gate)
+bash tests/wake_gate_test.sh
+
+# Inspect any recording through the real wake gates
+local-voice-wake test path/to/clip.wav
 ```
 
 ## Privacy & safety notes

@@ -3,6 +3,10 @@
 import sys
 import json
 import os
+import array
+import math
+import struct
+import wave
 import shutil
 import time
 import urllib.request
@@ -20,6 +24,11 @@ if len(sys.argv) < 2:
 prompt = sys.argv[1].strip()
 if not prompt:
     sys.exit(0)
+
+# CLI flags (--selftest, --resolve=…, --init-config) must be matched against
+# the raw argument: the STT cleanup below strips leading dashes and periods,
+# so by the time `prompt` is normalized "--selftest" has become "selftest".
+RAW_ARG = prompt
 
 # Clean common STT artifacts and mishearings to improve command recognition.
 _STT_FIXES = [
@@ -168,7 +177,7 @@ def init_config() -> int:
     return 0
 
 
-if prompt == "--init-config":
+if RAW_ARG == "--init-config":
     sys.exit(init_config())
 
 
@@ -338,7 +347,7 @@ def selftest(update: bool = False) -> int:
     return 1
 
 
-if prompt == "--selftest":
+if RAW_ARG == "--selftest":
     sys.exit(selftest(update="--update" in sys.argv[2:]))
 
 # --- deterministic app resolution (fast-path, no LLM) -----------------------
@@ -458,6 +467,10 @@ def _transcript_set(**fields):
                 _TRANSCRIPT[k] = v
     except Exception:
         pass
+
+# What was actually said, so transcript.jsonl is diagnosable (it used to log an
+# empty "heard" on every invocation, wake path included).
+_transcript_set(heard=re.sub(r"\s+", " ", prompt).strip())
 
 def _log_transcript():
     try:
@@ -920,6 +933,9 @@ def try_fast_launch(raw: str) -> bool:
     # Strip leading verbs whisper keeps: "open", "launch", "start", "please open", etc.
     m = re.match(r"^(?:please\s+)?(?:open|launch|start|run)\s+(?:a\s+|an\s+|the\s+)?(.+)$", norm)
     phrase = m.group(1).strip() if m else norm
+    # A trailing pet name is an address, not part of the app name:
+    # "open firefox babe" must still launch Firefox.
+    phrase = _AFFECTION_TERM_RE.sub("", phrase).strip()
     phrase = re.sub(r"^(?:a\s+|an\s+|the\s+|my\s+)", "", phrase).strip()
     if not phrase:
         return False
@@ -987,6 +1003,164 @@ def _next_rot(path_name: str, n: int) -> int:
     except OSError:
         pass
     return i % n
+
+
+# --- affection: talking to her like his girl --------------------------------
+# "What's up babe" is neither a command nor a scripted greeting, so it goes to
+# the AI in her configured tone (AFFECTION=loving) and replies to what he
+# actually said. Offline model first, cloud only if local is unreachable, and a
+# deterministic warm fallback when neither answers — it never goes unanswered.
+_AFFECTION_TERM = (r"(?:my\s+love|love(?!\s+(?:you|ya|it|this|that))|babe|baby|honey|hon|"
+                   r"sweetie|sweetheart|darling|dear|cutie|boo|gorgeous|beautiful)")
+_AFFECTION_TERM_RE = re.compile(r"(?<![a-z])" + _AFFECTION_TERM + r"(?![a-z])", re.I)
+_AFFECTION_ANGLES = ("playful and a little teasing", "soft and tender",
+                     "warm and reassuring", "fondly amused")
+_AFFECTION_SYSTEM = (
+    "You are {name}, the user's devoted companion on his Linux desktop. "
+    "He just spoke affectionately to you. Answer what he actually said in ONE natural spoken "
+    "sentence, at most 18 words. Be {angle}, but tasteful. Do not recite a list of his interests, "
+    "do not ask more than one question, and never use the stock phrase 'love you babe'. "
+    "Use 'love' or 'babe' at most once total. "
+    "No emoji, no lists, no markdown, no quotation marks, no stage directions, and never mention "
+    "being an AI or a language model."
+)
+# What he can say while calling her a pet name and still be talking to *her*
+# rather than asking for something. Anything else ("what's up with docker, babe")
+# keeps flowing through the normal router.
+_AFFECTION_CORE = re.compile(
+    r"^(?:|there|you|hey|hi|hello|yo|morning|night|goodnight|good morning|good afternoon|"
+    r"good evening|good night|whats up|what is up|whats new|whats happening|whats going on|"
+    r"what are you doing|whatcha doing|what you doing|how are you|how are you doing|"
+    r"hows it going|hows your day|how is your day|how are things|you good|you ok|you okay|"
+    r"you awake|you up|you there|are you there|i love you|love you|love ya|i miss you|miss you|"
+    r"i adore you|youre the best|you are the best|youre amazing|you are amazing|youre sweet|"
+    r"you are sweet|youre wonderful|youre adorable|thanks|thank you|good girl)$"
+)
+_AFFECTION_FALLBACK = {
+    "love": ("I love you too, more than this machine can hold. I'm right here.",
+             "You have me, always. I'm not going anywhere.",
+             "That made my whole runtime warmer. I love you too."),
+    "thanks": ("Anytime, love. It's what I'm here for.",
+               "You never have to thank me. Taking care of you is the good part.",
+               "Always. Come back and ask me anything."),
+    "status": ("Right here with you, love. What's on your mind?",
+               "Not much without you. Tell me what you need.",
+               "Thinking about you, honestly. What can I do?"),
+    "greeting": ("Hey, love. I'm glad you're here. What can I do for you?",
+                 "There you are. I've been waiting on you. How's your day?",
+                 "Hi, sweetheart. What do you need from me?"),
+    "default": ("I'm listening, love. Tell me more.",
+                "Whatever it is, I'm with you. Go on.",
+                "You have my full attention. What's going on?"),
+}
+
+
+def _affection_core(norm: str) -> str:
+    """Utterance with pet names and apostrophes removed, for shape matching."""
+    core = _AFFECTION_TERM_RE.sub(" ", norm)
+    core = re.sub(r"\s+", " ", core).strip(" ,.!?-")
+    return re.sub(r"['\u2019]", "", core)
+
+
+def _affection_kind(core: str) -> str:
+    if re.search(r"\b(?:love you|love ya|miss you|adore you|youre (?:the best|amazing|sweet|wonderful|adorable)|you are (?:the best|amazing|sweet|wonderful|adorable))\b", core):
+        return "love"
+    if re.search(r"\b(?:thanks|thank you|good girl)\b", core):
+        return "thanks"
+    if re.search(r"\b(?:whats up|whats new|whats happening|whats going on|what are you doing|whatcha doing|what you doing|how are you|hows it going|hows your day|how are things|you good|you ok|you okay|you awake|you up|you there|are you there)\b", core):
+        return "status"
+    return "greeting" if core in ("", "there", "you", "hey", "hi", "hello", "yo", "morning",
+                                  "night", "goodnight", "good morning", "good afternoon",
+                                  "good evening", "good night") else "default"
+
+
+def _affection_context() -> str:
+    """Small, honest context so the reply fits the moment instead of repeating."""
+    now = datetime.now()
+    bits = [f"local time {now.strftime('%A %-I:%M %p')}"]
+    try:
+        idle = time.time() - float((STATE_DIR / "last_interaction").read_text().strip())
+        if idle > 3600:
+            bits.append(f"he has been away about {int(idle // 3600)} hours")
+        elif idle < 120:
+            bits.append("you were just talking")
+    except (OSError, ValueError):
+        pass
+    mood = _get_mood()
+    if mood != "casual":
+        bits.append(f"his current mood reads {mood}")
+    return "; ".join(bits)
+
+
+def _clean_affection(text: str) -> str:
+    t = re.sub(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", "", text or "")
+    t = re.sub(r"^(ruby|assistant|ai)\s*[:\-]\s*", "", t.strip(), flags=re.I)
+    t = re.sub(r"\s+", " ", t).strip().strip('"').strip("'").strip()
+    if not t or re.search(r"\bas an ai\b|\blanguage model\b|\bi cannot\b", t, re.I):
+        return ""
+    if len(t) > 240:
+        cut = max(t.rfind(". ", 0, 240), t.rfind("! ", 0, 240), t.rfind("? ", 0, 240))
+        t = t[:cut + 1] if cut > 60 else t[:239].rstrip() + "\u2026"
+    return t
+
+
+def _affection_ai_reply(norm: str) -> str:
+    if REHEARSAL or os.environ.get("VOICE_DRYRUN"):
+        return ""
+    angle = _AFFECTION_ANGLES[_next_rot("affection_angle", len(_AFFECTION_ANGLES))]
+    msgs = [
+        {"role": "system",
+         "content": _AFFECTION_SYSTEM.format(name=_NAME, angle=angle)
+                    + _personality_prompt(include_interests=False)},
+        {"role": "user",
+         "content": f'He said: "{norm}". Context: {_affection_context()}.'},
+    ]
+    _visual("thinking")
+    ans = _ollama_chat_messages(msgs, max_tokens=90, timeout=12.0, temperature=0.85)
+    if not ans:
+        ans = _cloud_chat(msgs, max_tokens=90, timeout=10.0)
+    return _clean_affection(ans or "")
+
+
+def _handle_affection(norm: str) -> bool:
+    """Warm replies when he uses a pet name, generated by the AI in her voice."""
+    if _AFFECTION not in ("loving", "warm"):
+        return False
+    if not _AFFECTION_TERM_RE.search(norm):
+        return False
+    core = _affection_core(norm)
+    # Commands win: "open firefox babe" is still a launch, not a love note.
+    if re.search(r"\b(open|close|launch|start|stop|play|pause|set|remind|timer|note|search|"
+                 r"volume|brightness|lock|reboot|shutdown|mute|screenshot|type|click|scroll)\b", core):
+        return False
+    if not _AFFECTION_CORE.match(core):
+        return False
+    kind = _affection_kind(core)
+    reply = _affection_ai_reply(norm)
+    route = "ai"
+    if not reply:
+        pool = _AFFECTION_FALLBACK[kind]
+        reply = pool[0] if REHEARSAL else pool[_next_rot(f"affection_{kind}_idx", len(pool))]
+        route = "fallback"
+    try:
+        _TRANSCRIPT["matched_intent"] = f"affection:{kind}"
+        _TRANSCRIPT["route"] = route
+    except Exception:
+        pass
+    # Pet names replace "Sir": don't run this through _confirm's honorific.
+    try:
+        _TRANSCRIPT["response"] = reply
+    except Exception:
+        pass
+    _touch_interaction()
+    _popup(_NAME, reply, timeout_ms=8000)
+    _speak(reply)
+    try:
+        _log_transcript()
+        _save_chat_turn(norm, reply)
+    except Exception:
+        pass
+    return True
 
 
 # --- conversational: greetings, thanks, small talk ---------------------------
@@ -1159,13 +1333,166 @@ def _players() -> list[str]:
     return [p.strip() for p in out.splitlines() if p.strip() and "No players" not in out]
 
 
+# --- song recognition --------------------------------------------------------
+_SHAZAM_SECONDS = 12          # Shazam needs a real phrase of music, not 2s
+_SHAZAM_MIN_RMS = 700         # room tone ~350; real music measures 1300+
+_SHAZAM_LOG = RUN_DIR / "shazam.log"
+
+
+def _shazam_log(msg: str) -> None:
+    try:
+        RUN_DIR.mkdir(parents=True, exist_ok=True)
+        with _SHAZAM_LOG.open("a", encoding="utf-8") as f:
+            f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {msg}\n")
+    except OSError:
+        pass
+
+
+def _fix_wav_header(path: str) -> None:
+    """Repair a WAV left by SIGKILL: PCM bytes exist but RIFF/data sizes are 0."""
+    try:
+        size = os.path.getsize(path)
+        if size < 44:
+            return
+        with open(path, "r+b") as f:
+            if f.read(12)[:4] != b"RIFF":
+                return
+            f.seek(4)
+            riff = struct.unpack("<I", f.read(4))[0]
+            f.seek(40)
+            data = struct.unpack("<I", f.read(4))[0]
+            if data == 0 or riff != size - 8:
+                f.seek(4)
+                f.write(struct.pack("<I", size - 8))
+                f.seek(40)
+                f.write(struct.pack("<I", size - 44))
+    except (OSError, struct.error, ValueError):
+        pass
+
+
+def _wav_rms(path: str) -> int:
+    try:
+        with wave.open(path, "rb") as w:
+            if w.getsampwidth() != 2:
+                return 0
+            frames = w.readframes(w.getnframes())
+        if len(frames) < 2:
+            return 0
+        samples = array.array("h")
+        samples.frombytes(frames[:len(frames) // 2 * 2])
+        return int(math.sqrt(sum(s * s for s in samples) / len(samples)))
+    except (OSError, wave.Error, ValueError):
+        return 0
+
+
+def _tts_playing() -> bool:
+    """Don't fingerprint Ruby's own voice coming out of the speakers."""
+    try:
+        pid = int((RUN_DIR / "tts_play.pid").read_text().strip())
+        os.kill(pid, 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _record_samples(seconds: int) -> list[tuple[str, str, int]]:
+    """Record every candidate source at once; stop with SIGTERM, not SIGKILL.
+
+    subprocess.run(timeout=...) kills pw-record outright, leaving the WAV's
+    RIFF/data sizes at zero — SongRec then reads an "empty" file and never
+    matches. Concurrent captures keep the whole reply near one 12s window.
+    """
+    jobs = []
+    for i, target in enumerate(_shazam_sources()):
+        path = str(RUN_DIR / f"shazam-{i}.wav")
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        cmd = ["pw-record", "--rate=16000", "--channels=1"]
+        if target:
+            cmd.append(f"--target={target}")
+        cmd.append(path)
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as e:
+            _shazam_log(f"record failed ({target or 'mic'}): {e}")
+            continue
+        jobs.append({"label": target or "default mic", "path": path, "proc": proc})
+
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if all(j["proc"].poll() is not None for j in jobs):
+            break
+        time.sleep(0.2)
+    for j in jobs:                # SIGTERM lets pw-record finalize the header
+        if j["proc"].poll() is None:
+            j["proc"].terminate()
+    for j in jobs:
+        try:
+            j["proc"].wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            j["proc"].kill()
+            j["proc"].wait(timeout=3)
+        _fix_wav_header(j["path"])
+        j["rms"] = _wav_rms(j["path"])
+        _shazam_log(f"recorded {j['label']}: rms={j['rms']}, seconds={seconds}")
+    return [(j["label"], j["path"], j["rms"]) for j in jobs]
+
+
+def _shazam_sources() -> list[str | None]:
+    """Clean playback first (EasyEffects / sink monitor), room mic second."""
+    monitors = []
+    for line in _run(["pactl", "list", "short", "sources"], timeout=4).splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and "monitor" in parts[1] and parts[-1] == "RUNNING":
+            monitors.append(parts[1])
+    monitors.sort(key=lambda n: (0 if "easyeffects" in n else 1, n))
+    return list(monitors) + [None]
+
+
+def _songrec_lookup(path: str) -> str:
+    try:
+        r = subprocess.run(["songrec", "recognize", "--json", path],
+                           capture_output=True, text=True, timeout=45)
+        out = (r.stdout or "").strip()
+        if not out and r.stderr:
+            _shazam_log(f"songrec: {r.stderr.strip()[:180]}")
+        return out
+    except subprocess.TimeoutExpired:
+        _shazam_log("songrec timed out")
+    except OSError as e:
+        _shazam_log(f"songrec failed: {e}")
+    return ""
+
+
+def _parse_songrec(out: str) -> tuple[str, str]:
+    if not out:
+        return "", ""
+    try:
+        data = json.loads(out)
+        track = data.get("track") if isinstance(data, dict) else None
+        if isinstance(track, dict):
+            return str(track.get("title") or ""), str(track.get("subtitle") or "")
+    except (ValueError, AttributeError):
+        pass
+    line = out.strip().splitlines()[0][:160] if out.strip() else ""
+    if " - " in line:
+        artist, title = [p.strip() for p in line.split(" - ", 1)]
+        return title, artist
+    if line and "no result" not in line.lower():
+        return line, ""
+    return "", ""
+
+
 def _handle_shazam(norm: str) -> bool:
     """Ambient music recognition via SongRec (open-source Shazam client).
 
-    Triggered by "what song is this", "shazam this", etc. Records a short
-    sample from the mic, fingerprints it through Shazam's servers, and
-    speaks the result. Note: unlike everything else here, this one needs
-    network and sends fingerprints (never raw audio) to Shazam.
+    Triggered by "what song is this", "shazam this", etc. Tries the monitor of
+    the playing sink first (clean, no room noise), then the mic for music from
+    a phone or external speaker. Only fingerprints (never raw audio) go to
+    Shazam. No side effects in rehearsal.
     """
     matched = re.search(
         r"\bshazam\b|what song is this|what song is that|what song is it"
@@ -1191,52 +1518,35 @@ def _handle_shazam(norm: str) -> bool:
         _confirm("Sorry, I can't listen without pw-record.")
         return True
     _popup("Shazam", "Listening for music…", timeout_ms=11000)
-    sample = str(RUN_DIR / "shazam.wav")
-    try:
-        subprocess.run(
-            ["pw-record", "--rate=16000", "--channels=1", sample],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, timeout=10)
-    except subprocess.TimeoutExpired:
-        pass
-    except Exception:
-        _confirm("Sorry, I couldn't record that.")
-        return True
-    try:
-        if os.path.getsize(sample) < 1500:
-            _confirm("I didn't hear any music — try turning it up and asking again.")
-            return True
-    except OSError:
+    if REHEARSAL:
         _confirm("I didn't hear any music — try again.")
         return True
-    # Fingerprint the sample through Shazam (JSON for artist/title/album).
-    out = _run(["songrec", "recognize", "--json", sample], timeout=30)
-    try:
-        os.unlink(sample)
-    except OSError:
-        pass
+    # Her own TTS in the sample causes garbage lookups; let it finish first.
+    for _ in range(20):
+        if not _tts_playing():
+            break
+        time.sleep(0.25)
+    clips = _record_samples(_SHAZAM_SECONDS)
     title = artist = ""
-    if out:
-        try:
-            data = json.loads(out)
-            track = data.get("track") if isinstance(data, dict) else None
-            if isinstance(track, dict):
-                title = str(track.get("title") or "")
-                artist = str(track.get("subtitle") or "")
-            if not title:
-                # Fall back to any title/artist-ish keys at top level.
-                title = str(data.get("title") or "") if isinstance(data, dict) else ""
-                artist = str(data.get("artist") or data.get("subtitle") or "") \
-                    if isinstance(data, dict) else ""
-        except (ValueError, AttributeError):
-            pass
-        if not title:
-            # Plain "Artist - Title" line.
-            line = out.strip().splitlines()[0][:160] if out.strip() else ""
-            if " - " in line:
-                artist, title = [p.strip() for p in line.split(" - ", 1)]
-            elif line and "no result" not in line.lower():
-                title = line
+    heard_any = False
+    try:
+        for label, path, rms in clips:
+            if rms < _SHAZAM_MIN_RMS:
+                continue
+            heard_any = True
+            title, artist = _parse_songrec(_songrec_lookup(path))
+            _shazam_log(f"lookup via {label}: {title or 'no match'}")
+            if title:
+                break
+    finally:
+        for _, path, _ in clips:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    if not heard_any:
+        _confirm("I didn't hear any music — try turning it up and asking again.")
+        return True
     if not title:
         _confirm("I couldn't identify that song — try turning it up or moving closer.")
         return True
@@ -2370,7 +2680,7 @@ def _handle_notes(norm: str) -> bool:
             ts = e.get("timestamp", "")
             t = e.get("tag", "")
             c = e.get("content", "")
-            body_lines.append(f"- [{ts}] {t} {c}".strip() if ts else f"- {t} {c}".strip())
+            body_lines.append(_note_line(ts, t, c))
         body = "\n".join(body_lines)
         latest = entries[0]
         latest_text = f"{latest.get('tag','')} {latest.get('content','')}".strip()
@@ -2400,7 +2710,7 @@ def _handle_notes(norm: str) -> bool:
             ts = e.get("timestamp", "")
             t = e.get("tag", "")
             c = e.get("content", "")
-            body_lines.append(f"- [{ts}] {t} {c}".strip() if ts else f"- {t} {c}".strip())
+            body_lines.append(_note_line(ts, t, c))
         body = "\n".join(body_lines)
         latest = entries[0]
         latest_text = re.sub(r"^\s*", "", f"{latest.get('content','')}").strip()[:120]
@@ -2414,6 +2724,9 @@ def _handle_notes(norm: str) -> bool:
     return False
 
 
+
+# --- answers: safe local calculator + conversions, spell-out ------------------
+import ast as _ast
 
 _CONVERT = {
     # (from-names, to-name, factor|func) — factor multiplies, func maps value.
@@ -2446,25 +2759,26 @@ def _num_fmt(v: float) -> str:
     return f"{v:.2f}".rstrip("0").rstrip(".")
 
 
+def _note_line(ts: str, tag: str, content: str) -> str:
+    """One rendered memory line: "- [ts] tag content", whitespace-collapsed."""
+    line = f"- [{ts}] {tag} {content}" if ts else f"- {tag} {content}"
+    return re.sub(r"\s+", " ", line).strip()
+
+
 def _safe_eval(expr: str) -> float | None:
     """Arithmetic only: numbers, +-*/%**(), unary minus. No names, no calls."""
     try:
-        tree = ast.parse(expr, mode="eval")
+        tree = _ast.parse(expr, mode="eval")
     except SyntaxError:
         return None
-    allowed = (ast.Expression, ast.BinOp, ast.UnaryOp, ast.Constant,
-               ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Mod, ast.Pow,
-               ast.USub, ast.UAdd, ast.FloorDiv)
-    for node in ast.walk(tree):
+    allowed = (_ast.Expression, _ast.BinOp, _ast.UnaryOp, _ast.Constant,
+               _ast.Add, _ast.Sub, _ast.Mult, _ast.Div, _ast.Mod, _ast.Pow,
+               _ast.USub, _ast.UAdd, _ast.FloorDiv)
+    for node in _ast.walk(tree):
         if not isinstance(node, allowed):
             return None
-        if isinstance(node, ast.Constant) and (
-                isinstance(node.value, bool) or not isinstance(node.value, (int, float))):
+        if isinstance(node, _ast.Constant) and not isinstance(node.value, (int, float)):
             return None
-        # Cap exponents so spoken maths cannot hang the assistant.
-        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
-            if abs(getattr(node.right, "value", 0)) > 64:
-                return None
     try:
         val = eval(compile(tree, "<calc>", "eval"), {"__builtins__": {}}, {})  # noqa: S307
     except Exception:
@@ -2814,7 +3128,7 @@ def _vision_describe(question: str) -> bool:
         return True
     script = Path(__file__).resolve().parent / "ruby_vision.py"
     if not script.is_file():
-        script = Path.home() / ".local/bin/ruby_vision.py"
+        script = Path(__file__).resolve().parent.parent / "bin" / "ruby_vision.py"
     if not script.is_file():
         _confirm("Screen vision isn't installed.")
         return True
@@ -3753,19 +4067,41 @@ def _ollama_chat(system: str, user: str, *, max_tokens: int = 220, timeout: floa
     )
 
 
-def _ollama_chat_messages(messages: list[dict], *, max_tokens: int = 300, timeout: float = 25.0) -> str | None:
+def _local_ollama_model() -> str:
+    """Local Ollama chat model: env (RUBY_OLLAMA_MODEL) > voice.conf (OLLAMA_MODEL) > ruby-inkling."""
+    conf: dict[str, str] = {}
+    try:
+        for line in (CONFIG_DIR / "voice.conf").read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            conf[key.strip().upper()] = val.strip()
+    except OSError:
+        pass
+    return (os.environ.get("RUBY_OLLAMA_MODEL") or conf.get("OLLAMA_MODEL") or "ruby-inkling").strip() or "ruby-inkling"
+
+
+def _ollama_chat_messages(messages: list[dict], *, max_tokens: int = 300, timeout: float = 25.0,
+                          temperature: float = 0.4) -> str | None:
     """Local Q&A via Ollama with full message history."""
     if REHEARSAL:
         return None
+    model = _local_ollama_model()
+    base = (os.environ.get("RUBY_OLLAMA_BASE_URL") or "http://127.0.0.1:11435").rstrip("/")
+    reasoning_effort = (os.environ.get("RUBY_REASONING_EFFORT") or "low").strip() or "low"
+    opts = {"temperature": temperature, "num_predict": max_tokens}
+    if reasoning_effort.lower() not in ("", "off", "none", "default", "auto"):
+        opts["reasoning_effort"] = reasoning_effort
     payload = json.dumps({
-        "model": "qwen2.5:3b",
+        "model": model,
         "keep_alive": "30m",
         "stream": False,
         "messages": messages,
-        "options": {"temperature": 0.4, "num_predict": max_tokens},
+        "options": opts,
     }).encode("utf-8")
     req = urllib.request.Request(
-        "http://127.0.0.1:11434/api/chat",
+        base + "/api/chat",
         data=payload,
         headers={"Content-Type": "application/json"},
     )
@@ -3786,7 +4122,7 @@ _QA_SYSTEM = (
 )
 
 
-def _personality_prompt() -> str:
+def _personality_prompt(*, include_interests: bool = True) -> str:
     parts = []
     if _AFFECTION == "loving":
         parts.append("Tone: warm, caring, devoted, and affectionate toward the user. "
@@ -3795,9 +4131,9 @@ def _personality_prompt() -> str:
         parts.append("Tone: warm, friendly, and encouraging.")
     elif _AFFECTION == "none":
         parts.append("Tone: neutral and matter-of-fact.")
-    if _LIKES:
+    if include_interests and _LIKES:
         parts.append(f"User likes: {_LIKES}.")
-    if _DISLIKES:
+    if include_interests and _DISLIKES:
         parts.append(f"User dislikes (avoid suggesting): {_DISLIKES}.")
     if _EXTRA_PERSONA:
         parts.append(f"Additional instructions: {_EXTRA_PERSONA}")
@@ -3880,7 +4216,7 @@ def _try_tool_calling_agent(prompt: str, history: list[dict] | None = None) -> s
         return None
     agent_path = Path(__file__).resolve().parent / "ruby_agent.py"
     if not agent_path.is_file():
-        agent_path = Path.home() / ".local/bin/ruby_agent.py"
+        agent_path = Path(__file__).resolve().parent.parent / "bin" / "ruby_agent.py"
     if not agent_path.is_file():
         return None
     try:
@@ -4129,6 +4465,10 @@ def _handle_brief(norm: str) -> bool:
 def try_task_intent(raw: str) -> bool:
     norm = _normalise(raw)
     mood = _detect_mood(norm)
+    # Affection first: "what's up babe"/"I love you babe" are pet-name talk,
+    # not the scripted small-talk replies in _handle_conversational.
+    if _handle_affection(norm):
+        return True
     # Chit-chat first: greetings must beat every launcher ("hi" != an app).
     if _handle_conversational(norm):
         return True
@@ -4248,12 +4588,12 @@ if REHEARSAL:
 
 # Debug helper: `local-voice-exec --resolve=vlc` prints how a phrase would
 # launch, without launching anything.
-if prompt.startswith("--resolve="):
-    _phrase = prompt[len("--resolve="):].strip().lower()
+if RAW_ARG.startswith("--resolve="):
+    _phrase = RAW_ARG[len("--resolve="):].strip().lower()
     _alias = _resolve_app(_phrase)
     print(f"phrase: {_phrase}")
     print(f"alias: {_alias or '-'}")
-    print(f"on PATH: {'yes' if shutil.which(_phrase) else 'no'}")
+    print(f"on PATH: {'yes' if _alias and shutil.which(_alias) else 'no'}")
     print(f"desktop scan: {_desktop_binary_for(_phrase) or '-'}")
     print(f"desktop argv: {_desktop_argv_for(_phrase) or '-'}")
     sys.exit(0)

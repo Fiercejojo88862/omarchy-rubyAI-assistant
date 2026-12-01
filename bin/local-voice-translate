@@ -21,8 +21,9 @@ import urllib.request
 from pathlib import Path
 
 CONF = Path.home() / ".config/voice-assistant/translate.conf"
-OLLAMA = "http://127.0.0.1:11434/api/chat"
-MODEL = os.environ.get("TRANSLATE_MODEL", "qwen2.5:3b")
+_OLLAMA_BASE = (os.environ.get("RUBY_OLLAMA_BASE_URL") or "http://127.0.0.1:11435").rstrip("/")
+OLLAMA = _OLLAMA_BASE + "/api/chat"
+MODEL = os.environ.get("TRANSLATE_MODEL") or os.environ.get("RUBY_OLLAMA_MODEL") or "ruby-inkling"
 
 # Spoken language name -> ISO code. Argos/Libre/Ollama all accept these.
 LANG_CODES = {

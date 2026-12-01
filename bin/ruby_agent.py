@@ -74,7 +74,7 @@ def _cloud_conf():
 
 def _local_model():
     c = _read_kv(CONFIG_DIR / "voice.conf")
-    return c.get("OLLAMA_MODEL", "qwen2.5:3b") or "qwen2.5:3b"
+    return (os.environ.get("RUBY_OLLAMA_MODEL") or c.get("OLLAMA_MODEL") or "ruby-inkling") or "ruby-inkling"
 
 
 def _run(cmd, timeout=12, input_text=None, cwd=None):
@@ -1027,13 +1027,18 @@ def _openai_chat(base_url, api_key, model, messages, tools, timeout=20, max_toke
 
 
 def _ollama_chat(model, messages, tools, timeout=30, max_tokens=500):
-    url = "http://127.0.0.1:11434/api/chat"
+    base = (os.environ.get("RUBY_OLLAMA_BASE_URL") or "http://127.0.0.1:11435").rstrip("/")
+    url = base + "/api/chat"
+    reasoning_effort = (os.environ.get("RUBY_REASONING_EFFORT") or "low").strip() or "low"
+    opts = {"temperature": 0.3, "num_predict": max_tokens}
+    if reasoning_effort.lower() not in ("", "off", "none", "default", "auto"):
+        opts["reasoning_effort"] = reasoning_effort
     payload = {
         "model": model,
         "messages": messages,
         "stream": False,
         "keep_alive": "30m",
-        "options": {"temperature": 0.3, "num_predict": max_tokens},
+        "options": opts,
     }
     if tools:
         payload["tools"] = tools

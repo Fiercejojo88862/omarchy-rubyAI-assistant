@@ -110,8 +110,8 @@ SPEAK	<time>. Nothing on the calendar.  Docker is quiet.
 HANDLER	brief
 
 ## what do you see
-POPUP	Ruby	Sorry, I couldn't read the screen: screen reading is disabled in rehearsal
-SPEAK	Sorry, I couldn't read the screen: screen reading is disabled in rehearsal
+POPUP	Ruby	Screen vision is disabled in rehearsal.
+SPEAK	Screen vision is disabled in rehearsal.
 HANDLER	computer
 
 ## scroll down 5

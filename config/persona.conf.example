@@ -24,6 +24,9 @@ HONORIFIC_ON_ERRORS=1
 
 # AFFECTION: tone toward you. none | friendly | warm | loving
 #             "loving" = devoted, caring, affectionate (Ruby Engine personality).
+#             "loving"/"warm" also lets her answer pet-name talk ("what's up
+#             babe", "I love you sweetie") with a fresh AI reply in that tone.
+#             "none"/"friendly" keep those phrases on the plain scripted path.
 AFFECTION=friendly
 
 # LIKES: comma-separated things she knows you like (used for warm/personal replies).

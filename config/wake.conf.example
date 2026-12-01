@@ -9,14 +9,24 @@ WAKE_AUTOSTART=0
 WAKE_PHRASES=
 
 # Seconds to listen for your command after the wake word is heard alone.
-WAKE_COMMAND_SECONDS=6
+# Saying "Hey Ruby, what time is it" in one breath skips this wait entirely.
+WAKE_COMMAND_SECONDS=5
 
-# Chunk length (seconds) for wake detection scans (2-4 recommended).
-WAKE_CHUNK_SECONDS=2.5
+# Detection window (seconds). Shorter = faster reaction; the overlap below
+# keeps phrases that straddle a recording boundary from being missed.
+WAKE_CHUNK_SECONDS=1.5
+
+# Tail of each window carried into the next (hop = chunk - overlap).
+# Keep overlap >= the length of a spoken "Hey Ruby" (~0.8s).
+WAKE_OVERLAP_SECONDS=0.8
 
 # Optional: whisper model for wake/chunk detection (default: fast model like base.en).
-# Command captured after "Yes?" uses WHISPER_MODEL from voice.conf when set.
 WAKE_WHISPER_MODEL=
+
+# Optional: model for the command pass. Default is the same fast model (~0.7s);
+# point this at ggml-large-v3-turbo.bin only if you need better accuracy and
+# don't mind ~1.9s extra latency.
+WAKE_COMMAND_MODEL=
 
 # Allow barge-in: interrupt Piper TTS playback when you start speaking (1/0).
 # Requires compatible audio setup (AEC recommended for best results).
@@ -24,3 +34,24 @@ BARGE_IN=0
 
 # Wake acknowledgment sound when "Hey Ruby" is detected (1/0).
 WAKE_SOUND=1
+
+# --- Wake gating (false-positive control) -----------------------------------
+# A chunk must clear every gate below before Ruby reacts. All defaults are
+# tuned for the internal mic array; raise WAKE_MIN_RMS if she fires on room
+# noise, lower it if she ignores you from across the room.
+# RMS floor of the 16-bit chunk. Room tone measures ~300-400 here.
+WAKE_MIN_RMS=500
+
+# Mean whisper token probability (special tokens excluded). Hallucinated text scores low.
+WAKE_MIN_CONF=0.45
+
+# Seconds that must pass between two accepted detections.
+WAKE_COOLDOWN=1.5
+
+# Never listen while Ruby is speaking (1 = on). Without this she hears her own
+# voice, and saying her own name re-triggers her.
+WAKE_SKIP_DURING_TTS=1
+
+# Extra seconds ignored after her playback ends.
+WAKE_TTS_GUARD_SECONDS=1.2
+

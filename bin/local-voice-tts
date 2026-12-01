@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
-# local-voice-tts — Siri voice: Piper en_GB-southern_english_female-low.
-# Stock British female voice pitch-matched to your recording (median F0 and
-# range overlap beat jenny/cori/alba on identical text). Single engine:
-# offline, sub-second, no warm-up, no background jobs.
+# local-voice-tts — Ruby's voice: natural young-adult British female (Piper Cori).
+# Chosen to match her image: youthful and energetic without an artificial pitch
+# shift (rubberband lift made her sound chipmunky). Single engine: offline,
+# sub-second, no warm-up, no background jobs.
 set -euo pipefail
 TEXT="${*:-}"
 [[ -z "$TEXT" ]] && exit 0
 TEXT="$(echo "$TEXT" | cut -c1-280)"
 
 VOICE_CONF="$HOME/.config/voice-assistant/voice.conf"
-VOICE_MODEL="$HOME/.local/share/piper/en_GB-southern_english_female-low.onnx"
-# Delivery: clear and measured. Tune these three to taste.
+VOICE_MODEL="$HOME/.local/share/piper/en_GB-cori-high.onnx"
+# Delivery: young, lively, natural. Tune these three to taste.
 # voice.conf provides defaults; VOICE_* env vars override.
-RATE="1.0"    # piper length-scale: lower = faster (1.0 is model default)
-ENERGY="0.8"  # piper noise-scale: higher = more expressive (default 0.667)
-LIFT="1.05"   # rubberband pitch lift: higher = brighter, tempo untouched
+RATE="1.02"    # piper length-scale: lower = faster (1.0 is model default)
+ENERGY="0.82"  # piper noise-scale: higher = more expressive (default 0.667)
+LIFT="1.0"     # rubberband pitch lift: 1.0 = no artificial pitch shift
 SPEAK_DELAY="0.15"
 if [[ -f "$VOICE_CONF" ]]; then
     while IFS='=' read -r k v; do
@@ -43,18 +43,37 @@ chmod 700 "$RUN"
 RAW_WAV="$RUN/tts_raw.wav"
 HIRES="$RUN/tts_hires.wav"
 
-command -v piper >/dev/null 2>&1 || { notify-send -t 2500 "Voice" "piper not installed" 2>/dev/null || true; exit 1; }
+# Resolve a Piper CLI that actually runs. Arch's `piper` package (0.8) owns
+# /usr/bin/piper but imports the legacy `piper.application` module; the pip
+# piper-tts package owns ~/.local/bin/piper and the `piper` Python module.
+# PATH puts /usr/bin first, so plain `piper` resolves to the broken binary.
+# Prefer an executable that passes --help; fall back to `python3 -m piper`.
+PIPER_CMD=()
+for _cand in "$HOME/.local/bin/piper" "$(command -v piper 2>/dev/null || true)"; do
+    [[ -n "$_cand" && -x "$_cand" ]] || continue
+    if "$_cand" --help >/dev/null 2>&1; then
+        PIPER_CMD=("$_cand")
+        break
+    fi
+done
+if (( ${#PIPER_CMD[@]} == 0 )) && python3 -m piper --help >/dev/null 2>&1; then
+    PIPER_CMD=(python3 -m piper)
+fi
+if (( ${#PIPER_CMD[@]} == 0 )); then
+    notify-send -t 2500 "Voice" "piper not usable (run install.sh)" 2>/dev/null || true
+    exit 1
+fi
 [[ -f "$VOICE_MODEL" ]] || { notify-send -t 2500 "Voice" "southern voice missing (re-run install.sh)" 2>/dev/null || true; exit 1; }
 
 # Master to 48kHz 24-bit: pitch lift + resample + gentle warmth + loudness.
 if command -v ffmpeg >/dev/null 2>&1; then
-    if echo "$TEXT" | piper --model "$VOICE_MODEL" --length-scale "$RATE" --noise-scale "$ENERGY" --output_file "$RAW_WAV" >/dev/null 2>&1; then
+    if echo "$TEXT" | "${PIPER_CMD[@]}" --model "$VOICE_MODEL" --length-scale "$RATE" --noise-scale "$ENERGY" --output_file "$RAW_WAV" >/dev/null 2>&1; then
         ffmpeg -v error -y -i "$RAW_WAV" -af \
 "rubberband=pitch=$LIFT,aresample=48000:resampler=soxr:precision=28:cheby=1,highpass=f=70,equalizer=f=150:width_type=o:width=1:gain=1.5,loudnorm=I=-16:TP=-1.5:LRA=7" \
 -ar 48000 -ac 2 -c:a pcm_s24le "$HIRES" 2>/dev/null && RAW_WAV="$HIRES"
     fi
 else
-    echo "$TEXT" | piper --model "$VOICE_MODEL" --length-scale "$RATE" --noise-scale "$ENERGY" --output_file "$RAW_WAV" >/dev/null 2>&1 || exit 1
+    echo "$TEXT" | "${PIPER_CMD[@]}" --model "$VOICE_MODEL" --length-scale "$RATE" --noise-scale "$ENERGY" --output_file "$RAW_WAV" >/dev/null 2>&1 || exit 1
 fi
 
 # Stop any previous Ruby TTS playback so responses don't overlap/talk over each

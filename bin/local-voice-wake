@@ -22,15 +22,28 @@ VOICE_CONF="$HOME/.config/voice-assistant/voice.conf"
 
 ASSISTANT_NAME="Ruby"
 WAKE_PHRASES=""
-WAKE_COMMAND_SECONDS="6"
-WAKE_CHUNK_SECONDS="2.5"
+WAKE_COMMAND_SECONDS="5"
+WAKE_CHUNK_SECONDS="1.5"      # analysis window (was 2.5 — that added latency)
+WAKE_OVERLAP_SECONDS="0.8"    # tail carried into the next window; hop = 0.7s
 WAKE_WHISPER_MODEL=""
+WAKE_COMMAND_MODEL=""         # fast command STT by default; set to a big model for accuracy
 WAKE_SOUND="1"
 BARGE_IN="0"
 WHISPER_MODEL=""
 WHISPER_LANG="en"
 WHISPER_THREADS="4"
+# Command-pass prompt: biases the model toward command verbs. NEVER used for the
+# wake pass — whisper echoes prompts on non-speech audio, which is how noise used
+# to turn into "open close launch search weather…" and wake the assistant.
 WHISPER_PROMPT="Ruby, Hey Ruby. open close launch search weather calendar timer reminder volume brightness screenshot scroll click type workspace window."
+# Wake-pass prompt: empty on purpose (see above).
+WAKE_PROMPT=""
+# Wake gating. A chunk must clear all of these before anything runs.
+WAKE_MIN_RMS="500"            # 16-bit RMS floor; measured room tone here is ~350
+WAKE_MIN_CONF="0.45"          # mean whisper token probability over the chunk
+WAKE_COOLDOWN="1.5"           # seconds between accepted detections
+WAKE_SKIP_DURING_TTS="1"      # never listen while Ruby is speaking (self-trigger)
+WAKE_TTS_GUARD_SECONDS="1.2"  # ignore the tail of her own playback
 if [[ -f "$HOME/.config/voice-assistant/persona.conf" ]]; then
     cfg_name=$(grep -E '^[[:space:]]*ASSISTANT_NAME[[:space:]]*=' "$HOME/.config/voice-assistant/persona.conf" 2>/dev/null | tail -1 | cut -d= -f2- | sed 's/#.*//;s/^[[:space:]]*//;s/[[:space:]]*$//') || true
     [[ -n "${cfg_name:-}" ]] && ASSISTANT_NAME="$cfg_name"
@@ -50,15 +63,29 @@ if [[ -f "$HOME/.config/voice-assistant/wake.conf" ]]; then
     cfg_phrases=$(grep -E '^[[:space:]]*WAKE_PHRASES[[:space:]]*=' "$HOME/.config/voice-assistant/wake.conf" 2>/dev/null | tail -1 | cut -d= -f2- | sed 's/#.*//;s/^[[:space:]]*//;s/[[:space:]]*$//') || true
     cfg_cmd=$(grep -E '^[[:space:]]*WAKE_COMMAND_SECONDS[[:space:]]*=' "$HOME/.config/voice-assistant/wake.conf" 2>/dev/null | tail -1 | cut -d= -f2- | sed 's/#.*//;s/^[[:space:]]*//;s/[[:space:]]*$//') || true
     cfg_chunk=$(grep -E '^[[:space:]]*WAKE_CHUNK_SECONDS[[:space:]]*=' "$HOME/.config/voice-assistant/wake.conf" 2>/dev/null | tail -1 | cut -d= -f2- | sed 's/#.*//;s/^[[:space:]]*//;s/[[:space:]]*$//') || true
+    cfg_overlap=$(grep -E '^[[:space:]]*WAKE_OVERLAP_SECONDS[[:space:]]*=' "$HOME/.config/voice-assistant/wake.conf" 2>/dev/null | tail -1 | cut -d= -f2- | sed 's/#.*//;s/^[[:space:]]*//;s/[[:space:]]*$//') || true
     cfg_wmodel=$(grep -E '^[[:space:]]*(WAKE_WHISPER_MODEL|WHISPER_MODEL)[[:space:]]*=' "$HOME/.config/voice-assistant/wake.conf" 2>/dev/null | tail -1 | cut -d= -f2- | sed 's/#.*//;s/^[[:space:]]*//;s/[[:space:]]*$//') || true
+    cfg_cmdmodel=$(grep -E '^[[:space:]]*(WAKE_COMMAND_MODEL|CMD_WHISPER_MODEL)[[:space:]]*=' "$HOME/.config/voice-assistant/wake.conf" 2>/dev/null | tail -1 | cut -d= -f2- | sed 's/#.*//;s/^[[:space:]]*//;s/[[:space:]]*$//') || true
     cfg_wsound=$(grep -E '^[[:space:]]*WAKE_SOUND[[:space:]]*=' "$HOME/.config/voice-assistant/wake.conf" 2>/dev/null | tail -1 | cut -d= -f2- | sed 's/#.*//;s/^[[:space:]]*//;s/[[:space:]]*$//') || true
     cfg_barge=$(grep -E '^[[:space:]]*BARGE_IN[[:space:]]*=' "$HOME/.config/voice-assistant/wake.conf" 2>/dev/null | tail -1 | cut -d= -f2- | sed 's/#.*//;s/^[[:space:]]*//;s/[[:space:]]*$//') || true
+    cfg_minrms=$(grep -E '^[[:space:]]*WAKE_MIN_RMS[[:space:]]*=' "$HOME/.config/voice-assistant/wake.conf" 2>/dev/null | tail -1 | cut -d= -f2- | sed 's/#.*//;s/^[[:space:]]*//;s/[[:space:]]*$//') || true
+    cfg_minconf=$(grep -E '^[[:space:]]*WAKE_MIN_CONF[[:space:]]*=' "$HOME/.config/voice-assistant/wake.conf" 2>/dev/null | tail -1 | cut -d= -f2- | sed 's/#.*//;s/^[[:space:]]*//;s/[[:space:]]*$//') || true
+    cfg_cooldown=$(grep -E '^[[:space:]]*WAKE_COOLDOWN[[:space:]]*=' "$HOME/.config/voice-assistant/wake.conf" 2>/dev/null | tail -1 | cut -d= -f2- | sed 's/#.*//;s/^[[:space:]]*//;s/[[:space:]]*$//') || true
+    cfg_skiptts=$(grep -E '^[[:space:]]*WAKE_SKIP_DURING_TTS[[:space:]]*=' "$HOME/.config/voice-assistant/wake.conf" 2>/dev/null | tail -1 | cut -d= -f2- | sed 's/#.*//;s/^[[:space:]]*//;s/[[:space:]]*$//') || true
+    cfg_ttsguard=$(grep -E '^[[:space:]]*WAKE_TTS_GUARD_SECONDS[[:space:]]*=' "$HOME/.config/voice-assistant/wake.conf" 2>/dev/null | tail -1 | cut -d= -f2- | sed 's/#.*//;s/^[[:space:]]*//;s/[[:space:]]*$//') || true
     [[ -n "${cfg_phrases:-}" ]] && WAKE_PHRASES="$cfg_phrases"
     [[ -n "${cfg_cmd:-}" ]] && WAKE_COMMAND_SECONDS="$cfg_cmd"
     [[ -n "${cfg_chunk:-}" ]] && WAKE_CHUNK_SECONDS="$cfg_chunk"
+    [[ -n "${cfg_overlap:-}" ]] && WAKE_OVERLAP_SECONDS="$cfg_overlap"
     [[ -n "${cfg_wmodel:-}" ]] && WAKE_WHISPER_MODEL="${cfg_wmodel/#\~/$HOME}"
+    [[ -n "${cfg_cmdmodel:-}" ]] && WAKE_COMMAND_MODEL="${cfg_cmdmodel/#\~/$HOME}"
     [[ -n "${cfg_wsound:-}" ]] && WAKE_SOUND="$cfg_wsound"
     [[ -n "${cfg_barge:-}" ]] && BARGE_IN="$cfg_barge"
+    [[ -n "${cfg_minrms:-}" ]] && WAKE_MIN_RMS="$cfg_minrms"
+    [[ -n "${cfg_minconf:-}" ]] && WAKE_MIN_CONF="$cfg_minconf"
+    [[ -n "${cfg_cooldown:-}" ]] && WAKE_COOLDOWN="$cfg_cooldown"
+    [[ -n "${cfg_skiptts:-}" ]] && WAKE_SKIP_DURING_TTS="$cfg_skiptts"
+    [[ -n "${cfg_ttsguard:-}" ]] && WAKE_TTS_GUARD_SECONDS="$cfg_ttsguard"
 fi
 
 pick_fast_model() {
@@ -86,8 +113,12 @@ pick_best_model() {
 
 MODEL="$WAKE_WHISPER_MODEL"
 [[ -z "$MODEL" || ! -f "$MODEL" ]] && MODEL="$(pick_fast_model)"
-CMD_MODEL="$WHISPER_MODEL"
-[[ -z "$CMD_MODEL" || ! -f "$CMD_MODEL" ]] && CMD_MODEL="$(pick_best_model)"
+# Command pass: base.en is ~0.7s vs ~1.9s for large-v3-turbo and handles short
+# command phrases with the prompt bias just as well. Opt into the big model with
+# WAKE_COMMAND_MODEL in wake.conf if you ever need better accuracy.
+CMD_MODEL="$WAKE_COMMAND_MODEL"
+[[ -z "$CMD_MODEL" || ! -f "$CMD_MODEL" ]] && CMD_MODEL="$WHISPER_MODEL"
+[[ -z "$CMD_MODEL" || ! -f "$CMD_MODEL" ]] && CMD_MODEL="$(pick_fast_model)"
 
 name_lc=$(printf '%s' "$ASSISTANT_NAME" | tr '[:upper:]' '[:lower:]')
 if [[ -z "${WAKE_PHRASES}" ]]; then
@@ -109,8 +140,8 @@ set_state() {
 ruby_image() {
     local p
     for p in \
-        "$HOME/omarchy-siri/assets/ruby-assistant.png" \
-        "$HOME/omarchy-siri/assets/ruby-assistant.jpg" \
+        "$HOME/Documents/Ruby AI/assets/ruby-assistant.png" \
+        "$HOME/Documents/Ruby AI/assets/ruby-assistant.jpg" \
         "$HOME/Documents/omarchy-siri-archive/Ruby Photos/Ruby AI Assistant.png" \
         "$HOME/Documents/omarchy-siri-archive/Ruby Photos/Ruby AI Assistant.jpg"; do
         [[ -f "$p" ]] && { echo "$p"; return 0; }
@@ -178,14 +209,135 @@ record_for() {
     return 0
 }
 
+now_ms() { date +%s%3N 2>/dev/null || echo $(( $(date +%s) * 1000 )); }
+
+log_line() {
+    printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$LOG" 2>/dev/null || true
+}
+
+# 16-bit RMS of a wav. Prints 0 when unreadable, so a bad file can never pass.
+chunk_rms() {
+    python3 - "$1" <<'PY' 2>/dev/null || echo 0
+import struct, sys, wave
+try:
+    with wave.open(sys.argv[1], "rb") as w:
+        n = w.getnframes()
+        if n <= 0:
+            print(0); raise SystemExit
+        data = w.readframes(n)
+except Exception:
+    print(0); raise SystemExit
+if not data:
+    print(0); raise SystemExit
+s = struct.unpack("<" + "h" * (len(data) // 2), data[: len(data) // 2 * 2])
+print(int((sum(float(x) * x for x in s) / max(1, len(s))) ** 0.5))
+PY
+}
+
+# Keep a tail from the previous window so a phrase spoken across a recording
+# boundary is still heard. Pure stdlib WAV juggling — no ffmpeg dependency.
+wav_combine() {
+    python3 - "$1" "$2" "$3" <<'PY' 2>/dev/null || return 1
+import sys, wave
+parts = []
+for p in (sys.argv[1], sys.argv[2]):
+    try:
+        with wave.open(p, "rb") as w:
+            if w.getnchannels() == 1 and w.getsampwidth() == 2:
+                parts.append((w.getframerate(), w.readframes(w.getnframes())))
+    except Exception:
+        pass
+if not parts:
+    raise SystemExit(1)
+with wave.open(sys.argv[3], "wb") as out:
+    out.setnchannels(1); out.setsampwidth(2); out.setframerate(parts[0][0])
+    for _, data in parts:
+        out.writeframes(data)
+PY
+}
+
+wav_tail() {
+    python3 - "$1" "$2" "$3" <<'PY' 2>/dev/null || return 1
+import sys, wave
+try:
+    with wave.open(sys.argv[1], "rb") as w:
+        sr = w.getframerate()
+        frames = w.readframes(w.getnframes())
+    want = int(sr * float(sys.argv[3])) * 2
+    with wave.open(sys.argv[2], "wb") as out:
+        out.setnchannels(1); out.setsampwidth(2); out.setframerate(sr)
+        out.writeframes(frames[-want:] if want > 0 else b"")
+except Exception:
+    raise SystemExit(1)
+PY
+}
+
+# Mean token probability from whisper's -ojf sidecar, special tokens excluded.
+# Hallucinated text is a long mix of low-probability guesses, so the mean
+# separates it from real speech; the minimum does not (a short "Hey Ruby"
+# legitimately has one unsure token).
+wake_confidence() {
+    local jf="$1"
+    [[ -f "$jf" ]] || { echo 0; return 0; }
+    python3 - "$jf" <<'PY' 2>/dev/null || echo 0
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    print(0); raise SystemExit
+ps = []
+for seg in d.get("transcription") or []:
+    for t in seg.get("tokens") or []:
+        bare = (t.get("text") or "").strip()
+        if not bare:
+            continue
+        if bare.startswith("[_") or bare.startswith("<|") or "[" in bare or "]" in bare or "(" in bare:
+            continue
+        p = t.get("p")
+        if isinstance(p, (int, float)):
+            ps.append(float(p))
+if not ps:
+    print(0); raise SystemExit
+print(round(sum(ps) / len(ps), 3))
+PY
+}
+
+# Ruby's own playback must never reach the detector.
+tts_active() {
+    local pf="$RUN/tts_play.pid" pid
+    [[ "${WAKE_SKIP_DURING_TTS}" == "0" ]] && return 1
+    [[ -f "$pf" ]] || return 1
+    pid=$(cat "$pf" 2>/dev/null || true)
+    [[ -n "${pid:-}" ]] || return 1
+    kill -0 "$pid" 2>/dev/null
+}
+
+mentions_name() {
+    local t="$1"
+    printf '%s' "$t" | grep -Eqi "(^|[^a-z])(${_name_re})([^a-z]|$)"
+}
+
+# Prompt fragments that whisper regurgitates on non-speech. Never execute these.
+is_prompt_fragment() {
+    local t
+    t=$(normalize_punct "$1")
+    [[ -z "$t" ]] && return 0
+    [[ "$t" =~ ^(open close launch|launch open|close launch|of search weather|search weather calendar|open close|close open|weather calendar timer|ruby hey ruby) ]] && return 0
+    # verbs with no object ("launch open", "close", "open")
+    [[ "$t" =~ ^(launch|close|open|search|scroll|click)( (launch|close|open|search|scroll|click))+$ ]] && return 0
+    return 1
+}
+
 transcribe() {
     local wav="$1" model="${2:-$MODEL}" threads="${3:-$WHISPER_THREADS}"
+    local prompt="${4-$WHISPER_PROMPT}" want_conf="${5:-0}"
     [[ -f "$wav" ]] || { echo ""; return 0; }
     local sz
     sz=$(stat -c%s "$wav" 2>/dev/null || echo 0)
     [[ "$sz" -lt 1200 ]] && { echo ""; return 0; }
     local wargs=(-m "$model" -f "$wav" -t "$threads" -l "$WHISPER_LANG" --no-timestamps -nt -sns)
-    [[ -n "${WHISPER_PROMPT:-}" ]] && wargs+=(--prompt "$WHISPER_PROMPT")
+    [[ -n "${prompt:-}" ]] && wargs+=(--prompt "$prompt")
+    [[ "$want_conf" == "1" ]] && wargs+=(-ojf)
     local text
     text=$(whisper-cli "${wargs[@]}" 2>/dev/null \
         | tr '\n' ' ' \
@@ -231,19 +383,41 @@ extract_command() {
 
 wake_detected() {
     local norm="$1"
-    local normp
+    local normp stripped p
     normp=$(normalize_punct "$norm")
+    [[ -z "$normp" ]] && return 1
+    # Anchored match only: the phrase has to START the utterance (optionally after
+    # one filler word). Searching for the name anywhere made every song, video and
+    # stray "ruby" in the room fire the assistant.
+    #
+    # A bare name ("ruby") wakes only when it stands alone or is followed by a
+    # command cue, so "ruby red dress" / "ruby tuesday" stay ignored.
+    local follow='open|close|launch|start|stop|play|pause|resume|next|previous|skip|search|find|look|what|whats|how|when|where|who|why|is|are|can|could|do|does|did|set|turn|make|show|tell|give|take|put|lock|mute|unmute|volume|brightness|timer|remind|reminder|note|note down|remember|calculate|convert|translate|call|text|email|read|send|create|delete|remove|add|move|switch|go|focus|screenshot|scroll|click|type|play some|put on|check|manage|bring'
     IFS=',' read -ra phrases <<< "$WAKE_PHRASES"
     for p in "${phrases[@]}"; do
         p=$(printf '%s' "$p" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')
         [[ -z "$p" ]] && continue
-        [[ "$norm" == "$p"* || "$norm" == *" $p"* || "$norm" == *"$p"* || "$normp" == "$p"* || "$normp" == *" $p"* ]] && return 0
+        if [[ "$p" =~ ^(${_name_re})$ ]]; then
+            [[ "$normp" == "$p" ]] && return 0
+            printf '%s' "$normp" | grep -Eq "^(${_name_re})[[:space:]]+(${follow})([[:space:]]|$)" && return 0
+            continue
+        fi
+        [[ "$normp" == "$p" || "$normp" == "$p "* ]] && return 0
     done
-    # fuzzy name/phrase forms: "hey ruby", "a ruby", mishearings
-    if echo "$normp" | grep -Eq "(^|[[:space:]])(hey|hi|hello|ok|okay|a)[[:space:]]+(${_name_re})([[:space:]]|$)"; then
+    stripped=$(printf '%s' "$normp" | sed -E "s/^(um|uh|er|ah|oh|so|and|well|yeah|now|okay|ok)[[:space:]]+//")
+    if [[ "$stripped" != "$normp" ]]; then
+        for p in "${phrases[@]}"; do
+            p=$(printf '%s' "$p" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')
+            [[ -z "$p" ]] && continue
+            [[ "$stripped" == "$p" || "$stripped" == "$p "* ]] && return 0
+        done
+    fi
+    # Misheard name variants, still anchored to the start.
+    if printf '%s' "$normp" | grep -Eq "^(hey|hi|hello|ok|okay)[[:space:]]+(${_name_re})([[:space:]]|$)"; then
         return 0
     fi
-    if echo "$normp" | grep -Eq "^(${_name_re})([[:space:]]|$)"; then
+    # Bare name alone ("Ruby?") — not "ruby red" or "ruby tuesday".
+    if printf '%s' "$normp" | grep -Eq "^(${_name_re})$"; then
         return 0
     fi
     return 1
@@ -259,9 +433,17 @@ is_running() {
 run_loop() {
     need pw-record
     need whisper-cli
+    need python3
     rm -f "$STOPFILE"
     echo $$ > "$PIDFILE"
-    echo "$(date '+%F %T') wake listener started (name=$ASSISTANT_NAME)" >> "$LOG"
+    local last_wake_ms=0 tts_guard_until_ms=0 rms conf now decision skip_reason
+    local cooldown_ms tts_guard_ms hop_secs
+    local newchunk="$RUN/wake_new.wav" overlap="$RUN/wake_overlap.wav"
+    cooldown_ms=$(awk "BEGIN{printf \"%d\", ${WAKE_COOLDOWN:-1.5}*1000}")
+    tts_guard_ms=$(awk "BEGIN{printf \"%d\", ${WAKE_TTS_GUARD_SECONDS:-1.2}*1000}")
+    hop_secs=$(awk "BEGIN{h=${WAKE_CHUNK_SECONDS:-1.5}-${WAKE_OVERLAP_SECONDS:-0.8}; if(h<0.2) h=0.2; printf \"%.2f\", h}")
+    rm -f "$overlap" "$CHUNK" "$newchunk" "$CHUNK.json"
+    log_line "wake listener started (name=$ASSISTANT_NAME window=${WAKE_CHUNK_SECONDS}s hop=${hop_secs}s min_rms=$WAKE_MIN_RMS min_conf=$WAKE_MIN_CONF cooldown=${WAKE_COOLDOWN}s cmd_model=$(basename "$CMD_MODEL"))"
     while [[ ! -f "$STOPFILE" ]]; do
         # Don't fight push-to-talk recording.
         if [[ -f "$PTT_PID" ]]; then
@@ -271,18 +453,71 @@ run_loop() {
                 continue
             fi
         fi
+        # Never listen to Ruby herself: skip the whole chunk instead of
+        # transcribing her playback, then keep ignoring the tail for a moment.
+        now=$(now_ms)
+        if tts_active; then
+            tts_guard_until_ms=$(( now + tts_guard_ms ))
+            sleep 0.15
+            continue
+        fi
+        if [[ "$now" -lt "$tts_guard_until_ms" ]]; then
+            sleep 0.1
+            continue
+        fi
         rc=0
-        record_for "$WAKE_CHUNK_SECONDS" "$CHUNK" || rc=$?
+        record_for "$hop_secs" "$newchunk" || rc=$?
         if [[ "$rc" -eq 2 ]]; then
-            rm -f "$CHUNK"
+            rm -f "$newchunk"
             sleep 0.2
             continue
         fi
         [[ -f "$STOPFILE" ]] && break
-        text=$(transcribe "$CHUNK" "$MODEL")
-        [[ -z "$text" ]] && { rm -f "$CHUNK"; continue; }
+        # Overlap keeps a phrase that straddles a recording boundary intact.
+        if [[ -s "$overlap" ]] && wav_combine "$overlap" "$newchunk" "$CHUNK"; then
+            :
+        else
+            cp "$newchunk" "$CHUNK"
+        fi
+        wav_tail "$CHUNK" "$overlap" "$WAKE_OVERLAP_SECONDS" || true
+        # Energy gate: whisper happily invents words from room tone.
+        rms=$(chunk_rms "$CHUNK")
+        if [[ -z "${rms:-}" ]] || awk -v r="$rms" -v m="$WAKE_MIN_RMS" 'BEGIN{exit !(r < m)}'; then
+            rm -f "$CHUNK" "$CHUNK.json"
+            continue
+        fi
+        text=$(transcribe "$CHUNK" "$MODEL" "$WHISPER_THREADS" "$WAKE_PROMPT" 1)
+        conf=$(wake_confidence "$CHUNK.json")
+        rm -f "$CHUNK.json"
+        if [[ -z "$text" ]]; then
+            rm -f "$CHUNK"
+            continue
+        fi
         norm=$(normalize "$text")
-        if wake_detected "$norm"; then
+        decision="accept"
+        skip_reason=""
+        if ! wake_detected "$norm"; then
+            decision="reject"
+            skip_reason="phrase"
+        elif awk -v c="$conf" -v m="$WAKE_MIN_CONF" 'BEGIN{exit !(c < m)}'; then
+            decision="reject"
+            skip_reason="confidence"
+        elif [[ $(( $(now_ms) - last_wake_ms )) -lt "$cooldown_ms" ]]; then
+            decision="reject"
+            skip_reason="cooldown"
+        fi
+        # Log accepted hits and near misses (a name in the text that lost on a
+        # gate), so a future false positive is traceable instead of "random".
+        if [[ "$decision" == "accept" ]] || mentions_name "$text"; then
+            log_line "chunk rms=$rms conf=$conf text=\"$text\" -> ${decision}${skip_reason:+ ($skip_reason)}"
+        fi
+        if [[ "$decision" == "reject" ]]; then
+            rm -f "$CHUNK"
+            continue
+        fi
+        last_wake_ms=$(now_ms)
+        # Accepted wake: acknowledge, then run the attached command or listen.
+        if [[ -n "$norm" ]]; then
             set_state "wake"
             if [[ "$WAKE_SOUND" != "0" && "$WAKE_SOUND" != "false" && "$WAKE_SOUND" != "no" && "$WAKE_SOUND" != "off" ]]; then
                 play_wake_sound </dev/null >/dev/null 2>&1 &
@@ -300,6 +535,12 @@ run_loop() {
                         [[ -n "${cmd2// }" ]] && cmd="$cmd2"
                     fi
                 fi
+                if is_prompt_fragment "$cmd"; then
+                    log_line "dropped prompt fragment: \"$cmd\""
+                    rm -f "$CHUNK"
+                    set_state "idle"
+                    continue
+                fi
                 rm -f "$CHUNK"
                 set_state "thinking"
                 notify-send -t 1000 "Ruby" "Heard: $cmd" 2>/dev/null || true
@@ -309,8 +550,8 @@ run_loop() {
                 continue
             fi
             rm -f "$CHUNK"
-            # Gate VAD/listening for ~300ms after wake sound plays, then listen.
-            sleep 0.3
+            # Brief guard so the wake sound isn't captured as the command.
+            sleep 0.12
             set_state "listening"
             rc=0
             record_for "$WAKE_COMMAND_SECONDS" "$CMDWAV" || rc=$?
@@ -321,20 +562,27 @@ run_loop() {
                 continue
             fi
             set_state "thinking"
-            cmd=$(transcribe "$CMDWAV" "$CMD_MODEL" "${WHISPER_THREADS:-4}")
+            raw_cmd=$(transcribe "$CMDWAV" "$CMD_MODEL" "${WHISPER_THREADS:-4}")
             rm -f "$CMDWAV"
+            # Strip any wake phrase the user repeated while it was listening, so a
+            # second "Hey Ruby" can never be executed as a command.
+            cmd=$(extract_command "$(normalize "$raw_cmd")" "$raw_cmd")
+            if [[ -n "${cmd// }" ]] && is_prompt_fragment "$cmd"; then
+                log_line "dropped prompt fragment: \"$cmd\""
+                cmd=""
+            fi
             if [[ -n "${cmd// }" ]]; then
                 notify-send -t 1200 "Ruby" "Heard: $cmd" 2>/dev/null || true
                 ~/.local/bin/local-voice-exec "$cmd" </dev/null >>"$LOG" 2>&1 || true
+            else
+                log_line "no command captured (heard \"$raw_cmd\")"
             fi
             set_state "idle"
             sleep 0.3
-        else
-            rm -f "$CHUNK"
         fi
     done
-    rm -f "$PIDFILE" "$STOPFILE" "$CHUNK" "$CMDWAV"
-    echo "$(date '+%F %T') wake listener stopped" >> "$LOG"
+    rm -f "$PIDFILE" "$STOPFILE" "$CHUNK" "$newchunk" "$overlap" "$CMDWAV" "$CHUNK.json"
+    log_line "wake listener stopped"
 }
 
 case "${1:-}" in
@@ -362,11 +610,57 @@ case "${1:-}" in
     status)
         if is_running; then echo "running"; else echo "stopped"; fi
         ;;
+    log)
+        n="${2:-25}"
+        [[ -f "$LOG" ]] || { echo "no wake log yet ($LOG)"; exit 0; }
+        tail -n "${n:-25}" "$LOG"
+        ;;
+    test)
+        wav="${2:-}"
+        [[ -f "${wav:-}" ]] || { echo "usage: $0 test <file.wav>" >&2; exit 1; }
+        need whisper-cli
+        need python3
+        tf="$RUN/wake_test.wav"
+        cp "$wav" "$tf"
+        rms=$(chunk_rms "$tf")
+        text=$(transcribe "$tf" "$MODEL" "$WHISPER_THREADS" "$WAKE_PROMPT" 1)
+        conf=$(wake_confidence "$tf.json")
+        norm=$(normalize "$text")
+        verdict="ignored"
+        reason=""
+        cmd=""
+        if awk -v r="$rms" -v m="$WAKE_MIN_RMS" 'BEGIN{exit !(r < m)}'; then
+            reason="too quiet"
+        elif [[ -z "$text" ]]; then
+            reason="no speech"
+        elif ! wake_detected "$norm"; then
+            reason="wake phrase not at the start"
+        elif awk -v c="$conf" -v m="$WAKE_MIN_CONF" 'BEGIN{exit !(c < m)}'; then
+            reason="low confidence"
+        else
+            cmd=$(extract_command "$norm" "$text")
+            if [[ -n "${cmd// }" ]] && is_prompt_fragment "$cmd"; then
+                reason="prompt fragment"
+                cmd=""
+            else
+                verdict="WOULD WAKE"
+            fi
+        fi
+        printf 'file:    %s\n' "$wav"
+        printf 'rms:     %s (floor %s)\n' "${rms:-0}" "$WAKE_MIN_RMS"
+        printf 'conf:    %s (min %s)\n' "${conf:-0}" "$WAKE_MIN_CONF"
+        printf 'heard:   %s\n' "${text:-<nothing>}"
+        printf 'verdict: %s\n' "$verdict${reason:+ ($reason)}"
+        if [[ "$verdict" == "WOULD WAKE" ]]; then
+            printf 'command: %s\n' "${cmd:-<none: would listen for a command>}"
+        fi
+        rm -f "$tf" "$tf.json"
+        ;;
     run)
         run_loop
         ;;
     *)
-        echo "usage: $0 {start|stop|toggle|status|run}" >&2
+        echo "usage: $0 {start|stop|toggle|status|log [n]|test <file.wav>|run}" >&2
         exit 1
         ;;
 esac

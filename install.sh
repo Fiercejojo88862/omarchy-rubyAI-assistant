@@ -28,7 +28,7 @@ PULL_MODEL=1
 ASSUME_YES=0
 WHISPER_FILE="${WHISPER_FILE:-ggml-base.en.bin}"
 WHISPER_URL="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$WHISPER_FILE"
-PIPER_VOICES=(en_GB-southern_english_female-low en_GB-jenny_dioco-medium)
+PIPER_VOICES=(en_GB-cori-high en_GB-southern_english_female-low en_GB-jenny_dioco-medium)
 
 BEGIN_MARK="-- BEGIN RUBY VOICE (omarchy-siri)"
 END_MARK="-- END RUBY VOICE (omarchy-siri)"
@@ -40,7 +40,7 @@ for arg in "$@"; do
         --no-model)  PULL_MODEL=0 ;;
         --yes|-y)    ASSUME_YES=1 ;;
         -h|--help)
-            sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
             exit 0 ;;
         *) echo "unknown option: $arg (try --help)" >&2; exit 2 ;;
     esac
@@ -63,15 +63,30 @@ opencode_path() {
     } || true
 }
 
+# A `piper` on PATH is not enough: Arch's piper 0.8 owns /usr/bin/piper but
+# imports the legacy `piper.application` module, which the pip piper-tts
+# package replaces. Check that a CLI can actually run before trusting it.
+piper_works() {
+    local c
+    for c in "$HOME/.local/bin/piper" "$(command -v piper 2>/dev/null || true)"; do
+        [[ -n "$c" && -x "$c" ]] || continue
+        "$c" --help >/dev/null 2>&1 && return 0
+    done
+    python3 -m piper --help >/dev/null 2>&1
+}
+
 # Run a privileged command. In a terminal we use sudo (it can prompt); when the
 # installer is launched by an agent/GUI without a TTY we fall back to pkexec.
 as_root() {
     if (( EUID == 0 )); then
         "$@"
-    elif [[ -t 0 ]]; then
+    elif [[ -t 0 ]] && have sudo; then
         sudo "$@"
-    else
+    elif have pkexec; then
+        # No TTY (agent/GUI launch): GUI polkit agent.
         pkexec "$@"
+    else
+        die "need elevated rights and neither sudo nor pkexec was found (run as root)"
     fi
 }
 
@@ -119,6 +134,10 @@ doctor() {
              paplay canberra-gtk-play piper hyprctl python3; do
         if have "$t"; then ok "$t"; else fail "$t missing"; bad=$((bad+1)); fi
     done
+    if piper_works; then ok "piper CLI functional"; else
+        fail "piper CLI broken (reinstall: python3 -m pip install --user --break-system-packages --upgrade piper-tts)"
+        bad=$((bad+1))
+    fi
 
     info "Models"
     local model="$MODEL_DIR/$WHISPER_FILE"
@@ -136,12 +155,20 @@ doctor() {
     done
 
     info "Hyprland"
+    # Accept either a managed marked block or a hand-added Insert binding.
+    _insert_ok=0
     if [[ -f "$HYPR_CONF" ]] && grep -qF -- "$BEGIN_MARK" "$HYPR_CONF"; then
         ok "Insert binding block present"
+        _insert_ok=1
+    elif [[ -f "$HYPR_CONF" ]] && grep -Eq 'o\.(bind|rebind)\("Insert"' "$HYPR_CONF"; then
+        ok "Insert bound manually in $HYPR_CONF (add \"$BEGIN_MARK\" to manage it)"
+        _insert_ok=1
+    fi
+    if (( _insert_ok )); then
         if have hyprctl && hyprctl -j binds 2>/dev/null | grep -q '"key": *"Insert"'; then
             ok "Insert is live in Hyprland"
         else
-            warn "binding written but not loaded yet (hyprctl reload)"
+            warn "Insert is written but not loaded yet (hyprctl reload)"
         fi
     else
         fail "Insert binding missing from $HYPR_CONF"; bad=$((bad+1))
@@ -187,11 +214,19 @@ doctor() {
         warn "Ollama server not reachable"
     fi
 
-    info "Routing"
-    if routing_ok; then
-        ok "routing probe (rehearsal)"
+    info "Routing self-test"
+    _st_out=""
+    _st_ok=0
+    if _st_out=$("$REPO/bin/local-voice-exec" --selftest 2>&1); then
+        if grep -q "selftest: PASS" <<<"$_st_out"; then
+            _st_ok=1
+        fi
+    fi
+    if (( _st_ok )); then
+        ok "local-voice-exec --selftest"
     else
-        fail "routing probe (rehearsal)"; bad=$((bad+1))
+        fail "local-voice-exec --selftest"; bad=$((bad+1))
+        printf '%s\n' "$_st_out" | tail -6
     fi
 
     if (( bad > 0 )); then
@@ -214,10 +249,14 @@ elif (( SKIP_DEPS )); then
     warn "--no-deps: skipping pacman"
 else
     REQUIRED_PKGS=(
-        whisper-cpp ffmpeg pipewire libnotify libpulse libcanberra
+        ffmpeg pipewire libnotify libpulse libcanberra
         wl-clipboard grim curl python python-pip
         python-gobject gtk4 libadwaita
     )
+    # Only install whisper.cpp when no whisper-cli is present yet — GPU builds
+    # (whisper.cpp-cuda-bin / whisper.cpp-opencl) already own /usr/bin/whisper-cli
+    # and pacman would refuse the file conflict, aborting the whole transaction.
+    have whisper-cli || REQUIRED_PKGS+=(whisper-cpp)
     have ollama || REQUIRED_PKGS+=(ollama)
     MISSING=()
     for p in "${REQUIRED_PKGS[@]}"; do
@@ -225,10 +264,28 @@ else
     done
     if (( ${#MISSING[@]} )); then
         info "Installing: ${MISSING[*]}"
-        as_root pacman -S --needed --noconfirm -- "${MISSING[@]}" \
-            || warn "some packages failed to install; run --doctor to see what is missing"
+        FAILED_PKGS=()
+        for p in "${MISSING[@]}"; do
+            # One package per transaction: a single conflict/failure must not
+            # abort the remaining installs.
+            if as_root pacman -S --needed --noconfirm -- "$p"; then
+                ok "$p installed"
+            else
+                warn "$p failed to install (fix and re-run ./install.sh)"
+                FAILED_PKGS+=("$p")
+            fi
+        done
+        if (( ${#FAILED_PKGS[@]} )); then
+            warn "install incomplete; run: ./install.sh --doctor"
+        fi
     else
         ok "system packages already present"
+    fi
+fi
+if have whisper-cli; then
+    _wprov=$(pacman -Qo "$(command -v whisper-cli)" 2>/dev/null | awk '{print $(NF-1)}')
+    if [[ -n "$_wprov" ]]; then
+        ok "whisper-cli provided by $_wprov"
     fi
 fi
 
@@ -237,15 +294,15 @@ have songrec || warn "optional: songrec missing (Shazam song ID fallback)"
 
 # --------------------------------------------------------- 2. Python --------
 info "Installing Piper TTS"
-if have piper; then
-    ok "piper already installed"
+if piper_works; then
+    ok "piper TTS already usable"
 elif (( SKIP_DEPS )); then
     warn "--no-deps: skipping pip"
 else
     python3 -m pip install --user --break-system-packages --upgrade piper-tts \
         || die "piper-tts install failed"
     hash -r
-    have piper || warn "piper is not on PATH yet (add ~/.local/bin to PATH)"
+    piper_works || warn "no working piper CLI (local-voice-tts will use the pip module; add ~/.local/bin to PATH)"
 fi
 
 # Optional: Hyprland-native computer use.
@@ -383,26 +440,40 @@ fi
 
 # --------------------------------------------------------- 8. keybinding ----
 info "Installing Hyprland keybinding"
+INSERT_LINE='o.bind("Insert", "Ruby: talk / send", "local-voice toggle")'
+PANIC_LINE='o.bind("SUPER + ALT + BackSpace", "Panic: stop computer-use", "pkill -f hypruse")'
+_ins_missing=0
+_panic_missing=0
 if [[ ! -f "$HYPR_CONF" ]]; then
     warn "no $HYPR_CONF (not an Omarchy/Hyprland Lua config?)"
-    warn "add manually: o.bind(\"Insert\", \"Ruby: talk / send\", \"local-voice toggle\")"
-elif grep -qF -- "$BEGIN_MARK" "$HYPR_CONF"; then
-    ok "Ruby binding block already present"
-elif grep -Eq 'o\.(bind|rebind)\("Insert"' "$HYPR_CONF"; then
-    warn "Insert is already bound manually; leaving it untouched"
-    warn "Ruby needs: o.bind(\"Insert\", \"Ruby: talk / send\", \"local-voice toggle\")"
-else
+    warn "add manually: $INSERT_LINE"
+elif ! grep -qF -- "$BEGIN_MARK" "$HYPR_CONF"; then
+    if grep -Eq 'o\.(bind|rebind)\("Insert"' "$HYPR_CONF"; then
+        warn "Insert already bound manually; leaving it untouched"
+    else
+        _ins_missing=1
+    fi
+    if ! grep -qF -- "$PANIC_LINE" "$HYPR_CONF"; then
+        _panic_missing=1
+    fi
+fi
+if (( _ins_missing || _panic_missing )); then
     cp "$HYPR_CONF" "$HYPR_CONF.bak.$(date +%s)"
-    cat >> "$HYPR_CONF" <<EOF
-
-$BEGIN_MARK
--- Push-to-talk (toggle): press INS to record, press again to send.
-o.bind("Insert", "Ruby: talk / send", "local-voice toggle")
--- Computer-use panic key: kills any in-flight hypruse click/type/scroll.
-o.bind("SUPER + ALT + BackSpace", "Panic: stop computer-use", "pkill -f hypruse")
-$END_MARK
-EOF
-    ok "binding added (backup: $HYPR_CONF.bak.*)"
+    {
+        printf '\n%s\n' "-- BEGIN RUBY VOICE (omarchy-siri)"
+        printf '%s\n' '-- Push-to-talk (toggle): press INS to record, press again to send.'
+        if (( ! _ins_missing )); then
+            printf '%s\n' "$INSERT_LINE"
+        fi
+        printf '%s\n' '-- Computer-use panic key: kills any in-flight hypruse click/type/scroll.'
+        if (( ! _panic_missing )); then
+            printf '%s\n' "$PANIC_LINE"
+        fi
+        printf '%s\n' "-- END RUBY VOICE (omarchy-siri)"
+    } >> "$HYPR_CONF"
+    ok "Ruby binding block added (backup: $HYPR_CONF.bak.*)"
+elif [[ -f "$HYPR_CONF" ]] && grep -qF -- "-- BEGIN RUBY VOICE (omarchy-siri)" "$HYPR_CONF"; then
+    ok "Ruby binding block already present"
 fi
 
 if have hyprctl && [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
@@ -427,7 +498,7 @@ if truthy "$(conf_get "$CONF/wake.conf" WAKE_AUTOSTART 0)"; then
 Type=Application
 Name=Ruby Wake Word
 Comment=Start Ruby wake-word listener (Hey Ruby)
-Exec=local-voice-wake start
+Exec=$BIN/local-voice-wake start
 X-GNOME-Autostart-enabled=true
 EOF
     ok "wake-word listener will start on login"
@@ -456,21 +527,39 @@ fi
 if have ollama; then
     info "Checking the local LLM"
     OLLAMA_MODEL=$(conf_get "$CONF/cloud.conf" OLLAMA_MODEL qwen2.5:3b)
+    _model_present=0
     if ! ollama list >/dev/null 2>&1; then
-        warn "Ollama server not running."
-        warn "start it once with: systemctl enable --now ollama   (or: ollama serve)"
+        warn "Ollama server not running; trying to start it."
+        if systemctl is-enabled --quiet ollama >/dev/null 2>&1 || pacman -Q ollama >/dev/null 2>&1; then
+            if as_root systemctl enable --now ollama >/dev/null 2>&1; then
+                ok "ollama service started"
+            else
+                warn "could not start ollama; start it once manually: systemctl enable --now ollama"
+            fi
+        fi
+        sleep 3
     elif ollama list | awk 'NR>1 {print $1}' | grep -qx "$OLLAMA_MODEL"; then
         ok "Ollama model $OLLAMA_MODEL ready"
     elif (( ! PULL_MODEL )); then
         warn "--no-model: skipping pull of $OLLAMA_MODEL"
-    else
-        info "Pulling $OLLAMA_MODEL (~2GB, one time)..."
-        if ollama pull "$OLLAMA_MODEL"; then
+    elif [[ -t 0 ]]; then
+        _ans=""
+        read -r -p "Pull local LLM model $OLLAMA_MODEL (~2GB, one time)? [Y/n] " _ans || _ans=""
+        case "${_ans,,}" in
+            n|no) ;;
+            *) ASSUME_YES=1 ;;
+        esac
+    fi
+    if (( ASSUME_YES )) || { (( PULL_MODEL )) && [[ ! -t 0 ]]; }; then
+        if ollama list >/dev/null 2>&1 && ollama list | awk 'NR>1 {print $1}' | grep -qx "$OLLAMA_MODEL"; then
+            ok "Ollama model $OLLAMA_MODEL ready"
+        elif ollama pull "$OLLAMA_MODEL"; then
             ok "Ollama model $OLLAMA_MODEL ready"
         else
             warn "pull failed; deterministic skills still work without it"
         fi
     fi
+
 else
     warn "ollama missing: tool-calling agent disabled (deterministic skills still work)"
 fi
@@ -478,14 +567,22 @@ fi
 # --------------------------------------------------------- 12. verify -------
 info "Verifying installation"
 SELFTEST_FAILED=0
-if routing_ok; then
-    ok "routing probe passed"
+ST_OUT=""
+if ST_OUT=$("$BIN/local-voice-exec" --selftest 2>&1); then
+    if ! grep -q "selftest: PASS" <<<"$ST_OUT"; then
+        fail "routing self-test did not pass"
+        printf '%s\n' "$ST_OUT" | tail -8
+        SELFTEST_FAILED=1
+    else
+        ok "routing self-test passed"
+    fi
 else
-    fail "routing probe failed (run: $BIN/local-voice-exec \"what time is it\")"
+    fail "routing self-test failed (run: $BIN/local-voice-exec --selftest)"
+    printf '%s\n' "$ST_OUT"
     SELFTEST_FAILED=1
 fi
 have whisper-cli || { fail "whisper-cli still missing"; SELFTEST_FAILED=1; }
-have piper       || { fail "piper still missing"; SELFTEST_FAILED=1; }
+piper_works      || { fail "no working piper CLI"; SELFTEST_FAILED=1; }
 
 echo
 if (( SELFTEST_FAILED )); then

@@ -1,0 +1,14 @@
+[Unit]
+Description=Ruby voice assistant (wake word listener)
+After=graphical-session.target pipewire.service pipewire-pulse.service
+Wants=pipewire.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/local-voice-wake run
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

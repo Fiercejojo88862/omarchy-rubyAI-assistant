@@ -743,7 +743,7 @@ class RubyEngineWindow(Adw.ApplicationWindow):
             if 0 <= idx < len(self._voice_paths):
                 model = self._voice_paths[idx]
         updates = {
-            "VOICE_MODEL": model or "~/.local/share/piper/en_GB-southern_english_female-low.onnx",
+            "VOICE_MODEL": model or "~/.local/share/piper/en_GB-cori-high.onnx",
             "RATE": f"{self.rate_row.get_value():.2f}".rstrip('0').rstrip('.'),
             "ENERGY": f"{self.energy_row.get_value():.2f}".rstrip('0').rstrip('.'),
             "LIFT": f"{self.lift_row.get_value():.2f}".rstrip('0').rstrip('.'),

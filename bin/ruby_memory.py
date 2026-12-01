@@ -24,7 +24,7 @@ STATE_DIR = Path.home() / ".local/state/voice-assistant"
 SHARE_DIR = Path.home() / ".local/share/voice-assistant"
 DB_PATH = SHARE_DIR / "memory.db"
 LEGACY_NOTES = STATE_DIR / "notes.md"
-OLLAMA_URL = "http://127.0.0.1:11434"
+OLLAMA_URL = os.environ.get("RUBY_OLLAMA_BASE_URL", "http://127.0.0.1:11435")
 EMBED_MODEL = os.environ.get("RUBY_EMBED_MODEL", "nomic-embed-text")
 
 

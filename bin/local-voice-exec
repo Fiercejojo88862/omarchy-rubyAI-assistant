@@ -3726,7 +3726,7 @@ def _handle_docker(norm: str) -> bool:
 
 
 # --- unity workspace macro ---------------------------------------------------
-_UNITY_PROJECT = ""
+_UNITY_PROJECT = os.environ.get("RUBY_UNITY_PROJECT", "").strip()
 
 
 def _handle_unity(norm: str) -> bool:
@@ -4087,6 +4087,7 @@ def _ollama_chat_messages(messages: list[dict], *, max_tokens: int = 300, timeou
     """Local Q&A via Ollama with full message history."""
     if REHEARSAL:
         return None
+    timeout = 120 if (not timeout or timeout < 60) else timeout
     model = _local_ollama_model()
     base = (os.environ.get("RUBY_OLLAMA_BASE_URL") or "http://127.0.0.1:11435").rstrip("/")
     reasoning_effort = (os.environ.get("RUBY_REASONING_EFFORT") or "low").strip() or "low"

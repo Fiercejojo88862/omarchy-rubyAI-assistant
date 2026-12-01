@@ -1027,6 +1027,7 @@ def _openai_chat(base_url, api_key, model, messages, tools, timeout=20, max_toke
 
 
 def _ollama_chat(model, messages, tools, timeout=30, max_tokens=500):
+    timeout = 120 if (not timeout or timeout < 60) else timeout
     base = (os.environ.get("RUBY_OLLAMA_BASE_URL") or "http://127.0.0.1:11435").rstrip("/")
     url = base + "/api/chat"
     reasoning_effort = (os.environ.get("RUBY_REASONING_EFFORT") or "low").strip() or "low"

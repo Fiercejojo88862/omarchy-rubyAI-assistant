@@ -331,6 +331,36 @@ class RubyEngineWindow(Adw.ApplicationWindow):
         group.add(test_row)
         content.append(group)
 
+        # Online neural voice (edge-tts). Piper stays the offline fallback.
+        online = Adw.PreferencesGroup(
+            title="Online voice",
+            description="Neural voice (needs edge-tts + internet). Piper above remains the offline fallback.")
+        self.engine_row = Adw.ComboRow(title="Voice engine", subtitle="edge = online neural, piper = offline")
+        self.engine_store = Gtk.StringList()
+        self.engine_store.append("edge")
+        self.engine_store.append("piper")
+        self.engine_row.set_model(self.engine_store)
+        self.engine_row.set_selected(0)
+        online.add(self.engine_row)
+
+        self.edge_voice_row = Adw.EntryRow(title="Voice")
+        self.edge_voice_row.set_text("ja-JP-NanamiNeural")
+        online.add(self.edge_voice_row)
+
+        self.edge_pitch_row = Adw.EntryRow(title="Pitch")
+        self.edge_pitch_row.set_text("+35Hz")
+        online.add(self.edge_pitch_row)
+
+        self.edge_rate_row = Adw.EntryRow(title="Speed")
+        self.edge_rate_row.set_text("-15%")
+        online.add(self.edge_rate_row)
+
+        self.edge_volume_row = Adw.EntryRow(title="Volume")
+        self.edge_volume_row.set_text("+0%")
+        online.add(self.edge_volume_row)
+
+        content.append(online)
+
         group2 = Adw.PreferencesGroup(title="Behavior &amp; timing")
         self.stop_grace_row = Adw.SpinRow.new_with_range(0.0, 1.5, 0.05)
         self.stop_grace_row.set_title("Stop grace (seconds)")
@@ -610,6 +640,12 @@ class RubyEngineWindow(Adw.ApplicationWindow):
             self.speak_delay_row.set_value(float(v.get("SPEAK_DELAY", v.get("VOICE_SPEAK_DELAY", "0.15"))))
         except Exception:
             self.speak_delay_row.set_value(0.15)
+        engine = (v.get("VOICE_ENGINE", v.get("ENGINE", "edge")) or "edge").strip().lower()
+        self.engine_row.set_selected(1 if engine == "piper" else 0)
+        self.edge_voice_row.set_text(v.get("VOICE_EDGE_VOICE", v.get("EDGE_VOICE", "ja-JP-NanamiNeural")) or "ja-JP-NanamiNeural")
+        self.edge_pitch_row.set_text(v.get("VOICE_EDGE_PITCH", v.get("EDGE_PITCH", "+35Hz")) or "+35Hz")
+        self.edge_rate_row.set_text(v.get("VOICE_EDGE_RATE", v.get("EDGE_RATE", "-15%")) or "-15%")
+        self.edge_volume_row.set_text(v.get("VOICE_EDGE_VOLUME", v.get("EDGE_VOLUME", "+0%")) or "+0%")
         self.show_heard_row.set_active(v.get("SHOW_HEARD", "1").lower() not in ("0", "false", "no", "off"))
         self.sample_text_row.set_text(v.get("SAMPLE_TEXT", "") or "I'm Ruby, your voice assistant on Omarchy. How can I help?")
 
@@ -751,6 +787,11 @@ class RubyEngineWindow(Adw.ApplicationWindow):
             "SPEAK_DELAY": f"{self.speak_delay_row.get_value():.2f}".rstrip('0').rstrip('.'),
             "SHOW_HEARD": "1" if self.show_heard_row.get_active() else "0",
             "SAMPLE_TEXT": self.sample_text_row.get_text().strip(),
+            "VOICE_ENGINE": "piper" if self.engine_row.get_selected() == 1 else "edge",
+            "VOICE_EDGE_VOICE": self.edge_voice_row.get_text().strip() or "ja-JP-NanamiNeural",
+            "VOICE_EDGE_PITCH": self.edge_pitch_row.get_text().strip() or "+35Hz",
+            "VOICE_EDGE_RATE": self.edge_rate_row.get_text().strip() or "-15%",
+            "VOICE_EDGE_VOLUME": self.edge_volume_row.get_text().strip() or "+0%",
         }
         write_conf("voice.conf", updates)
         self.toast("Voice settings saved")

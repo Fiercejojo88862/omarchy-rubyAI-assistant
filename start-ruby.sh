@@ -29,7 +29,9 @@ AGENT="$SCRIPT_DIR/bin/ruby_agent.py"
 
 cleanup() {
   # Trap (EXIT INT TERM): as soon as Ruby AI exits, tear down the ephemeral ollama.
-  docker stop "$CONTAINER_NAME" >/dev/null 2>&1 || true
+  # rm -f (not just stop): the container can end up in a transient "Dead" state
+  # where --rm does not fire, leaving a stale container behind.
+  docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 trap 'exit 130' INT

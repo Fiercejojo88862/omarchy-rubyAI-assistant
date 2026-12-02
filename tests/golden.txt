@@ -210,7 +210,9 @@ SPEAK	150 fahrenheit is 65.56 celsius.
 HANDLER	calc
 
 ## 18% tip on 45
-LLM	qwen2.5:3b
+POPUP	Ruby	18 percent of 45 is 8.1.
+SPEAK	18 percent of 45 is 8.1.
+HANDLER	calc
 
 ## how do you say good morning in spanish
 POPUP	Translation	no engine answered

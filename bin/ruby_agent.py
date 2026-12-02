@@ -1026,27 +1026,65 @@ def _openai_chat(base_url, api_key, model, messages, tools, timeout=20, max_toke
         return json.loads(resp.read().decode("utf-8"))
 
 
+_ANSWER_RULE = (
+    "Think silently if you must, then finish with one final line that starts with "
+    "'ANSWER:' followed by only the spoken reply, in plain language. "
+    "Never add anything after that line."
+)
+
+
+def _extract_answer(text: str) -> str:
+    """Return only the text after the last ANSWER: marker (model thinks out loud)."""
+    if not text:
+        return ""
+    last = None
+    for m in re.finditer(r"ANSWER:\s*", text):
+        last = m
+    if last:
+        text = text[last.end():]
+    return text.strip()
+
+
+def _messages_to_prompt(messages: list) -> str:
+    lines = []
+    for m in messages or []:
+        role = str(m.get("role") or "user").lower()
+        if role == "system":
+            continue
+        content = str(m.get("content") or "")
+        if m.get("tool_calls"):
+            content = content + "\n" + json.dumps(m.get("tool_calls"))
+        lines.append(f"{role.upper()}: {content}".rstrip())
+    return "\n".join(lines)
+
+
 def _ollama_chat(model, messages, tools, timeout=30, max_tokens=500):
+    # Local backend uses /api/generate: Ollama's /api/chat returns empty content
+    # for the Inkling GGUF (done_reason=stop, eval_count~1); /api/generate with a
+    # plain prompt string produces the completion correctly.
     timeout = 120 if (not timeout or timeout < 60) else timeout
     base = (os.environ.get("RUBY_OLLAMA_BASE_URL") or "http://127.0.0.1:11435").rstrip("/")
-    url = base + "/api/chat"
+    url = base + "/api/generate"
+    system_text = "\n".join(
+        str(m.get("content") or "") for m in (messages or [])
+        if str(m.get("role") or "").lower() == "system").strip()
     reasoning_effort = (os.environ.get("RUBY_REASONING_EFFORT") or "low").strip() or "low"
     opts = {"temperature": 0.3, "num_predict": max_tokens}
     if reasoning_effort.lower() not in ("", "off", "none", "default", "auto"):
         opts["reasoning_effort"] = reasoning_effort
     payload = {
         "model": model,
-        "messages": messages,
+        "system": (system_text + "\n\n" + _ANSWER_RULE).strip(),
+        "prompt": _messages_to_prompt(messages),
         "stream": False,
-        "keep_alive": "30m",
         "options": opts,
     }
-    if tools:
-        payload["tools"] = tools
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        data = json.loads(resp.read().decode("utf-8"))
+    content = _extract_answer(data.get("response") or "")
+    return {"choices": [{"message": {"role": "assistant", "content": content}}]}
 
 
 def run_agent(prompt: str, history=None, context: str = "", max_steps: int = 3):

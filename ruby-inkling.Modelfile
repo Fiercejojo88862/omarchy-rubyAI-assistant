@@ -1,4 +1,14 @@
 FROM hf.co/unsloth/Inkling-2-Mini-GGUF:UD-IQ2_XXS
-PARAMETER num_predict 150
+
+TEMPLATE """{{ if .System }}<|message_system|><|content_text|>{{ .System }}<|end_message|>{{ end }}{{ if .Messages }}{{ range .Messages }}<|message_{{ .Role }}|><|content_text|>{{ .Content }}<|end_message|>{{ end }}{{ else }}{{ if .Prompt }}<|message_user|><|content_text|>{{ .Prompt }}<|end_message|>{{ end }}{{ end }}<|message_model|><|content_text|>"""
+
 PARAMETER temperature 0.7
-SYSTEM "You are Ruby, a friendly local-first voice assistant for the user. Keep replies to two sentences or fewer. Reply in plain spoken language only. No markdown, no asterisks, no bullet points, no numbered lists, no emojis, no headings, no code blocks, no URLs."
+PARAMETER num_predict 150
+PARAMETER stop <|message_system|>
+PARAMETER stop <|content_text|>
+PARAMETER stop <|end_message|>
+PARAMETER stop <|message_user|>
+PARAMETER stop <|message_model|>
+PARAMETER stop <|content_model_end_sampling|>
+PARAMETER stop <|message_user|><|content_text|>
+SYSTEM "You are Ruby, a friendly local-first voice assistant for the user. Keep replies to two sentences or fewer. Reply in plain spoken language only. No markdown, no asterisks, no bullet points, no numbered lists, no emojis, no headings, no code blocks, no URLs. Think silently if you must, then finish with one final line that starts with ANSWER: followed by only the spoken reply."

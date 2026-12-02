@@ -1862,9 +1862,25 @@ _DAY_NAMES = ("monday", "tuesday", "wednesday", "thursday", "friday",
               "saturday", "sunday")
 
 
+def _omarchy_weather_place() -> str:
+    """Weather place Omarchy currently reports (kept in sync with the wifi)."""
+    try:
+        r = subprocess.run(["omarchy-weather-location"], capture_output=True,
+                           text=True, timeout=4)
+        return (r.stdout or "").strip()
+    except Exception:
+        return ""
+
+
 def _fetch_forecast(place: str | None) -> dict | None:
-    """Live 3-day + hourly forecast via wttr.in j1 (chance of rain included)."""
+    """Live 3-day + hourly forecast via wttr.in j1 (chance of rain included).
+
+    With no explicit place, ask Omarchy rather than letting wttr.in geolocate
+    by IP — the IP can resolve to a different town than the stored location.
+    """
     from urllib.parse import quote
+    if not place:
+        place = _omarchy_weather_place() or None
     query = quote(place, safe="") if place else ""
     try:
         r = subprocess.run(

@@ -14,6 +14,8 @@
 models/
 
 # --- Live personal data ---
+persona.conf
+voice.conf
 calendar.conf
 cloud.conf
 cloud_usage.json

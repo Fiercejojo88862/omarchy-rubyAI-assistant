@@ -5,6 +5,17 @@
 # Original voice is snapshotted in voice-backups/; ruby-voice-restore reverts it.
 VOICE_MODEL=~/.local/share/piper/en_GB-cori-high.onnx
 
+# --- Voice engine ---
+# edge  = Microsoft neural voice (online, needs `pip install --user edge-tts`).
+#         Default: a Japanese female voice reading English (light Japanese
+#         accent), pitched up for a young, cute delivery.
+# piper = offline Cori voice above. Used automatically if edge is unreachable.
+VOICE_ENGINE=edge
+VOICE_EDGE_VOICE=ja-JP-NanamiNeural
+VOICE_EDGE_PITCH=+35Hz
+VOICE_EDGE_RATE=+10%
+VOICE_EDGE_VOLUME=+0%
+
 # Piper length-scale: lower = faster, higher = slower (1.0 = model default).
 RATE=1.02
 

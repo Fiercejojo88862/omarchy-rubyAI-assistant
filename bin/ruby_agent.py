@@ -1033,16 +1033,27 @@ _ANSWER_RULE = (
 )
 
 
+_ANSWER_MARKER_RE = re.compile(
+    r"(?:ANSWER:|Final only\.|Final answer:|Final:|Done\.)\s*", re.IGNORECASE)
+
+
 def _extract_answer(text: str) -> str:
-    """Return only the text after the last ANSWER: marker (model thinks out loud)."""
+    """Return only the reply after the model's last final-answer marker.
+
+    The Inkling model thinks out loud; it ends a run with a marker such as
+    'ANSWER:', 'Final only.' or 'Done.' and then the actual spoken reply.
+    """
+    text = (text or "").strip()
     if not text:
         return ""
     last = None
-    for m in re.finditer(r"ANSWER:\s*", text):
+    for m in _ANSWER_MARKER_RE.finditer(text):
         last = m
     if last:
-        text = text[last.end():]
-    return text.strip()
+        tail = text[last.end():].strip()
+        if tail:
+            return tail
+    return text
 
 
 def _messages_to_prompt(messages: list) -> str:
@@ -1069,6 +1080,7 @@ def _ollama_chat(model, messages, tools, timeout=30, max_tokens=500):
         str(m.get("content") or "") for m in (messages or [])
         if str(m.get("role") or "").lower() == "system").strip()
     reasoning_effort = (os.environ.get("RUBY_REASONING_EFFORT") or "low").strip() or "low"
+    max_tokens = max(int(max_tokens or 0), 600)
     opts = {"temperature": 0.3, "num_predict": max_tokens}
     if reasoning_effort.lower() not in ("", "off", "none", "default", "auto"):
         opts["reasoning_effort"] = reasoning_effort

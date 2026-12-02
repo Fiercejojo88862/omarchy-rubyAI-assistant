@@ -305,6 +305,15 @@ else
     piper_works || warn "no working piper CLI (local-voice-tts will use the pip module; add ~/.local/bin to PATH)"
 fi
 
+# Optional: online neural voice (VOICE_ENGINE=edge in voice.conf). Piper remains
+# the offline fallback, so this is nice-to-have, never required.
+if ! command -v edge-tts >/dev/null 2>&1; then
+    if (( ! SKIP_DEPS )); then
+        python3 -m pip install --user --break-system-packages --upgrade edge-tts \
+            >/dev/null 2>&1 || warn "edge-tts install failed (online voice unavailable; Piper still works)"
+    fi
+fi
+
 # Optional: Hyprland-native computer use.
 if ! python3 -c 'import hypruse' >/dev/null 2>&1; then
     if (( ! SKIP_DEPS )); then

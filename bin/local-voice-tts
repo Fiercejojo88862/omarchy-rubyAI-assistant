@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# local-voice-tts — Ruby's voice: natural young-adult British female (Piper Cori).
-# Chosen to match her image: youthful and energetic without an artificial pitch
-# shift (rubberband lift made her sound chipmunky). Single engine: offline,
-# sub-second, no warm-up, no background jobs.
+# local-voice-tts — Ruby's voice.
+# Default engine: edge-tts (Microsoft neural, online) with a Japanese female
+# voice reading English, pitched/rated up for a cute, young delivery.
+# Fallback engine: Piper Cori (offline, sub-second) if edge is unreachable.
 set -euo pipefail
 TEXT="${*:-}"
 [[ -z "$TEXT" ]] && exit 0
@@ -12,6 +12,11 @@ VOICE_CONF="$HOME/.config/voice-assistant/voice.conf"
 VOICE_MODEL="$HOME/.local/share/piper/en_GB-cori-high.onnx"
 # Delivery: young, lively, natural. Tune these three to taste.
 # voice.conf provides defaults; VOICE_* env vars override.
+VOICE_ENGINE="edge"                 # edge | piper
+EDGE_VOICE="ja-JP-NanamiNeural"     # Japanese female reading English
+EDGE_PITCH="+35Hz"                  # higher = cuter/younger
+EDGE_RATE="+10%"                    # faster = livelier
+EDGE_VOLUME="+0%"
 RATE="1.02"    # piper length-scale: lower = faster (1.0 is model default)
 ENERGY="0.82"  # piper noise-scale: higher = more expressive (default 0.667)
 LIFT="1.0"     # rubberband pitch lift: 1.0 = no artificial pitch shift
@@ -22,6 +27,11 @@ if [[ -f "$VOICE_CONF" ]]; then
         [[ -z "$k" || "$k" == \#* ]] && continue
         v="${v%%#*}"; v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"
         case "$k" in
+            VOICE_ENGINE|ENGINE) VOICE_ENGINE="$v" ;;
+            VOICE_EDGE_VOICE|EDGE_VOICE) EDGE_VOICE="$v" ;;
+            VOICE_EDGE_PITCH|EDGE_PITCH|EDGE_LIFT) EDGE_PITCH="$v" ;;
+            VOICE_EDGE_RATE|EDGE_RATE) EDGE_RATE="$v" ;;
+            VOICE_EDGE_VOLUME|EDGE_VOLUME) EDGE_VOLUME="$v" ;;
             VOICE_MODEL|MODEL) VOICE_MODEL="${v/#\~/$HOME}" ;;
             RATE|VOICE_RATE) RATE="$v" ;;
             ENERGY|VOICE_ENERGY|NOISE) ENERGY="$v" ;;
@@ -30,6 +40,12 @@ if [[ -f "$VOICE_CONF" ]]; then
         esac
     done < "$VOICE_CONF"
 fi
+VOICE_ENGINE="${VOICE_ENGINE:-piper}"
+EDGE_VOICE="${VOICE_EDGE_VOICE:-$EDGE_VOICE}"
+EDGE_PITCH="${VOICE_EDGE_PITCH:-$EDGE_PITCH}"
+EDGE_RATE="${VOICE_EDGE_RATE:-$EDGE_RATE}"
+EDGE_VOLUME="${VOICE_EDGE_VOLUME:-$EDGE_VOLUME}"
+VOICE_ENGINE="${VOICE_ENGINE_OVERRIDE:-$VOICE_ENGINE}"
 RATE="${VOICE_RATE:-$RATE}"
 ENERGY="${VOICE_ENERGY:-$ENERGY}"
 LIFT="${VOICE_LIFT:-$LIFT}"
@@ -42,38 +58,91 @@ mkdir -p "$RUN"
 chmod 700 "$RUN"
 RAW_WAV="$RUN/tts_raw.wav"
 HIRES="$RUN/tts_hires.wav"
+EDGE_MP3="$RUN/tts_edge.mp3"
 
+# --- Engine: edge-tts (online neural) -------------------------------------
+# Japanese voice reading English gives a light Japanese accent; pitch/rate
+# make it young and bright rather than the default adult read.
+synthesize_edge() {
+    local out="$1" edge="" try
+    edge="$(command -v edge-tts 2>/dev/null || true)"
+    [[ -z "$edge" ]] && return 1
+    command -v ffmpeg >/dev/null 2>&1 || return 1   # need mp3 -> wav mastering
+    for try in 1 2; do
+        if "$edge" --voice "$EDGE_VOICE" --pitch="$EDGE_PITCH" \
+                   --rate="$EDGE_RATE" --volume="$EDGE_VOLUME" \
+                   --text "$TEXT" --write-media "$out" >/dev/null 2>&1 \
+           && [[ -s "$out" ]]; then
+            return 0
+        fi
+        sleep 0.4 2>/dev/null || true
+    done
+    return 1
+}
+
+# --- Engine: Piper (offline fallback) -------------------------------------
 # Resolve a Piper CLI that actually runs. Arch's `piper` package (0.8) owns
 # /usr/bin/piper but imports the legacy `piper.application` module; the pip
 # piper-tts package owns ~/.local/bin/piper and the `piper` Python module.
 # PATH puts /usr/bin first, so plain `piper` resolves to the broken binary.
 # Prefer an executable that passes --help; fall back to `python3 -m piper`.
 PIPER_CMD=()
-for _cand in "$HOME/.local/bin/piper" "$(command -v piper 2>/dev/null || true)"; do
-    [[ -n "$_cand" && -x "$_cand" ]] || continue
-    if "$_cand" --help >/dev/null 2>&1; then
-        PIPER_CMD=("$_cand")
-        break
+resolve_piper() {
+    local _cand
+    for _cand in "$HOME/.local/bin/piper" "$(command -v piper 2>/dev/null || true)"; do
+        [[ -n "$_cand" && -x "$_cand" ]] || continue
+        if "$_cand" --help >/dev/null 2>&1; then
+            PIPER_CMD=("$_cand")
+            return 0
+        fi
+    done
+    if python3 -m piper --help >/dev/null 2>&1; then
+        PIPER_CMD=(python3 -m piper)
+        return 0
     fi
-done
-if (( ${#PIPER_CMD[@]} == 0 )) && python3 -m piper --help >/dev/null 2>&1; then
-    PIPER_CMD=(python3 -m piper)
-fi
-if (( ${#PIPER_CMD[@]} == 0 )); then
-    notify-send -t 2500 "Voice" "piper not usable (run install.sh)" 2>/dev/null || true
-    exit 1
-fi
-[[ -f "$VOICE_MODEL" ]] || { notify-send -t 2500 "Voice" "southern voice missing (re-run install.sh)" 2>/dev/null || true; exit 1; }
+    return 1
+}
 
-# Master to 48kHz 24-bit: pitch lift + resample + gentle warmth + loudness.
-if command -v ffmpeg >/dev/null 2>&1; then
-    if echo "$TEXT" | "${PIPER_CMD[@]}" --model "$VOICE_MODEL" --length-scale "$RATE" --noise-scale "$ENERGY" --output_file "$RAW_WAV" >/dev/null 2>&1; then
+synthesize_piper() {
+    [[ -f "$VOICE_MODEL" ]] || return 1
+    resolve_piper || return 1
+    if command -v ffmpeg >/dev/null 2>&1; then
+        echo "$TEXT" | "${PIPER_CMD[@]}" --model "$VOICE_MODEL" \
+            --length-scale "$RATE" --noise-scale "$ENERGY" \
+            --output_file "$RAW_WAV" >/dev/null 2>&1 || return 1
         ffmpeg -v error -y -i "$RAW_WAV" -af \
 "rubberband=pitch=$LIFT,aresample=48000:resampler=soxr:precision=28:cheby=1,highpass=f=70,equalizer=f=150:width_type=o:width=1:gain=1.5,loudnorm=I=-16:TP=-1.5:LRA=7" \
--ar 48000 -ac 2 -c:a pcm_s24le "$HIRES" 2>/dev/null && RAW_WAV="$HIRES"
+            -ar 48000 -ac 2 -c:a pcm_s24le "$HIRES" 2>/dev/null && RAW_WAV="$HIRES"
+        return 0
     fi
-else
-    echo "$TEXT" | "${PIPER_CMD[@]}" --model "$VOICE_MODEL" --length-scale "$RATE" --noise-scale "$ENERGY" --output_file "$RAW_WAV" >/dev/null 2>&1 || exit 1
+    echo "$TEXT" | "${PIPER_CMD[@]}" --model "$VOICE_MODEL" \
+        --length-scale "$RATE" --noise-scale "$ENERGY" \
+        --output_file "$RAW_WAV" >/dev/null 2>&1 || return 1
+    return 0
+}
+
+ENGINE_USED=""
+if [[ "$VOICE_ENGINE" == "edge" ]] && synthesize_edge "$EDGE_MP3"; then
+    # Master to 48kHz 24-bit: resample + gentle warmth + loudness (no added
+    # pitch shift; the voice already carries its own pitch setting).
+    if ffmpeg -v error -y -i "$EDGE_MP3" -af \
+"aresample=48000:resampler=soxr:precision=28:cheby=1,highpass=f=70,equalizer=f=150:width_type=o:width=1:gain=1.5,loudnorm=I=-16:TP=-1.5:LRA=7" \
+        -ar 48000 -ac 2 -c:a pcm_s24le "$HIRES" 2>/dev/null; then
+        RAW_WAV="$HIRES"
+        ENGINE_USED="edge"
+    fi
+fi
+
+if [[ -z "$ENGINE_USED" ]]; then
+    # edge unavailable (offline / blocked) or disabled: use Piper.
+    if [[ "$VOICE_ENGINE" == "edge" ]]; then
+        notify-send -t 2000 "Voice" "Online voice unreachable, using offline voice" 2>/dev/null || true
+    fi
+    if ! synthesize_piper; then
+        notify-send -t 2500 "Voice" "no usable TTS engine (run install.sh)" 2>/dev/null || true
+        exit 1
+    fi
+    ENGINE_USED="piper"
 fi
 
 # Stop any previous Ruby TTS playback so responses don't overlap/talk over each

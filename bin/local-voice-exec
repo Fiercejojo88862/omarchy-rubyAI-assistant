@@ -1798,7 +1798,7 @@ def _run(cmd: list[str], timeout: float = 6.0) -> str:
 
 
 def _speakable_weather(status: str) -> str:
-    # " · Temp 79°F · Wind ↑14mph" -> "It's 79 degrees in  with a 14 mile per hour wind!"
+    # "Springfield · Temp 79°F · Wind ↑14mph" -> "It's 79 degrees in Springfield with a 14 mile per hour wind!"
     m = re.search(r"(.+?)\s*·\s*Temp\s*([-\d.]+)°?\s*([CF])?.*?Wind\s*.?([\d.]+)\s*(\w+)?", status)
     if not m:
         return status

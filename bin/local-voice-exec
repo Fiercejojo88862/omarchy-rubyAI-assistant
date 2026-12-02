@@ -2467,10 +2467,10 @@ NOTES_FILE = STATE_DIR / "notes.md"  # legacy path (migrated automatically)
 
 # "log chest day" / "log oil change" / "log 12 bucks" auto-tag the entry.
 _LOG_TAGS = (
-    ("#gym", r"\b(gym|workout|chest|back day|leg day|legs|shoulder|arm day|cardio|run|ran|jog|scooter ride|gym)\b"),
-    ("#car", r"\b(oil|tire|tyre|brake|mini|car|car|car|repair|mechanic|inspection|alignment|gas|fuel|odometer|miles)\b"),
-    ("#money", r"\$|\b(dollar|dollars|bucks|spent|paid|cost|food|groceries)\b"),
-    ("#school", r"\b(exam|quiz|class|homework|assignment|study|studied|campus|it20[12]|lecture|lab)\b"),
+    ("#gym", r"\b(gym|workout|chest|back day|leg day|legs|shoulder|arm day|cardio|run|ran|jog|scooter ride)\b"),
+    ("#car", r"\b(oil|tire|tyre|brake|car|truck|suv|vehicle|repair|mechanic|inspection|alignment|gas|fuel|odometer|miles)\b"),
+    ("#money", r"\$|\b(dollar|dollars|bucks|spent|paid|cost|food|lunch|dinner|groceries)\b"),
+    ("#school", r"\b(exam|quiz|class|homework|assignment|study|studied|lecture|lab)\b"),
 )
 
 
@@ -3631,7 +3631,7 @@ def _handle_reminder(norm: str, raw: str) -> bool:
 def _handle_canvas(norm: str, raw: str) -> bool:
     if not re.search(r"\b(canvas|assignments?|homework|quiz|quizzes|lab|project|midterm|participation"
                      r"|what.*(left|due|remaining)|how many.*assignments?|did i (do|finish)|have i done"
-                     r"|missing|overdue|campus|it\s?12\d|it\s?20\d|campus)\b", norm):
+                     r"|missing|overdue)\b", norm):
         return False
     helper = str(Path.home() / "Work/bin/canvas-siri")
     if not (os.path.isfile(helper) and os.access(helper, os.X_OK)):
@@ -3831,31 +3831,31 @@ def _handle_moods(norm: str) -> bool:
     if re.search(r"take ?over|plotting|skynet|destroy (the world|humanity)|kill (me|us all)", norm):
         _confirm("I need your permission to run ls, let alone a takeover. What do you actually need?")
         return True
-    if re.search(r"\b(car|air suspension|wrench)\b|fix.{0,15}\b(car|car|mini|scooter|bike)\b", norm):
-        _confirm("If I had hands and a wrench, absolutely. Your dad's the hotline for that one.")
+    if re.search(r"\b(car|suspension|wrench)\b|fix.{0,15}\b(car|truck|suv|scooter|bike)\b", norm):
+        _confirm("If I had hands and a wrench, absolutely. Ask your mechanic for that one.")
         return True
-    if re.search(r"\ba friend\b", norm):
-        _confirm("Bold claim. But does he have a Hyprland voice assistant? Didn't think so.")
+    if re.search(r"\b(my friend|buddy|bro)\b", norm):
+        _confirm("Bold claim. But do they have a Hyprland voice assistant? Didn't think so.")
         return True
-    if re.search(r"\ba guest\b", norm):
+    if re.search(r"\bguest\b", norm):
         subprocess.run(["omarchy", "system", "lock"], stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, check=False)
-        _confirm("Locking down. Guest session for a guest.")
+        _confirm("Locking down. Guest session enabled.")
         return True
 
     # -- Casual: warm, short, ambient. --
     if re.search(r"\bgood morning\b.*(heading|leaving|heading out)|^(morning|good morning)\b.*(heading out|leaving|commute)|heading out|leaving for (campus|work|class)", norm):
         _confirm("Good morning. No live traffic feed on my end — drive safe. Want music queued?")
         return True
-    if re.search(r"\b(niu|scooter)\b", norm) and re.search(r"\b(campus|riding|taking|take|battery|charge)\b", norm):
-        _confirm("Have a good ride. Watch the potholes around the  campus.")
+    if re.search(r"\b(scooter|kick scooter)\b", norm) and re.search(r"\b(campus|riding|taking|take|battery|charge)\b", norm):
+        _confirm("Have a good ride. Watch the potholes around campus.")
         return True
-    if re.search(r"back from (the )?gym|just got back.*(gym|gym)|finished.*(workout|gym)|the gym", norm):
+    if re.search(r"back from (the )?gym|just got back.*gym|finished.*(workout|gym)", norm):
         _run(["omarchy", "brightness", "display", "30%"])
         _confirm("Welcome back. Water first — dimming the screens.")
         return True
     if re.search(r"\bzone out\b|\bneed a break\b|\bjust chill\b|\bchill for", norm):
-        _confirm("Say the word and I'll pull up Jellyfin. My , or ?")
+        _confirm("Say the word and I'll pull up Jellyfin. a show or a game?")
         return True
     if re.search(r"\bplay some music\b|\bneed energy\b|\bhype me up\b|\bpump me up\b", norm):
         if _players():
@@ -3867,11 +3867,11 @@ def _handle_moods(norm: str) -> bool:
 
     # -- Focus: supportive technical co-pilot. --
     if re.search(r"driving me crazy|stuck on|can'?t figure out", norm) and \
-            re.search(r"\b(node|express|async|route|unity|build|database|code|bug|error|it20[12])\b", norm):
+            re.search(r"\b(node|express|async|route|unity|build|database|code|bug|error)\b", norm):
         _set_mood("focus")
         _confirm("Take a breath. Walk me through the failing part and we'll debug it step by step.")
         return True
-    if re.search(r"\blong day\b|\btough day\b", norm) and re.search(r"\bcampus\b|campus|class", norm):
+    if re.search(r"\blong day\b|\btough day\b", norm) and re.search(r"\bcampus\b|class", norm):
         _set_mood("focus")
         _confirm("You survived. Want me to close Kitty and put something relaxing on?")
         return True
@@ -3879,7 +3879,7 @@ def _handle_moods(norm: str) -> bool:
         _set_mood("focus")
         _confirm("Canvas scaler is the usual suspect. Want me to open the project?")
         return True
-    if re.search(r"\bcampus\b|\bdatabase\b.*(setup|done|test|ready|help)|test.*tables|afs.*(server|ready)", norm):
+    if re.search(r"\bdatabase\b.*(setup|done|test|ready|help)|test.*tables|afs.*(server|ready)", norm):
         _set_mood("focus")
         _confirm("Ready when you are. Say the word and we'll test the tables.")
         return True
@@ -4556,7 +4556,7 @@ def try_task_intent(raw: str) -> bool:
     # route to that location; bare questions use home.
     if re.search(r"\b(weather|forecast|temperature|how (hot|cold|warm|humid)|will it rain|do i need (an? umbrella|a jacket))\b", norm):
         return _handle_weather(norm)
-    # Canvas / campus assignments — before calendar, since "what's due" overlaps.
+    # Canvas assignments — before calendar, since "what's due" overlaps.
     if _handle_canvas(norm, raw):
         return True
     # Calendar / schedule — before generic time, since "what's on today" overlaps.

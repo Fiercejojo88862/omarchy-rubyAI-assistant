@@ -129,7 +129,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "get_canvas",
-            "description": "Check Canvas/campus assignments, homework, quizzes, labs, projects, due/missing/overdue items.",
+            "description": "Check Canvas assignments, homework, quizzes, labs, projects, due/missing/overdue items.",
             "parameters": {
                 "type": "object",
                 "properties": {

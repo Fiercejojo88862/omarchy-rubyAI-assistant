@@ -4,7 +4,7 @@
 Monitors (configurable via ~/.config/voice-assistant/watcher.conf):
 - Upcoming iCloud calendar events (15 min before)
 - Docker container unexpected exits/crashes
-- Canvas/campus assignments due within 6 hours (if not completed)
+- Canvas assignments due within 6 hours (if not completed)
 - Unlock brief after session idle/locked > 2 hours
 
 Respects Ruby quiet/DND mode, deduplicates alerts, and logs triggers.

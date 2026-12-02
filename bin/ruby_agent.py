@@ -1069,6 +1069,33 @@ def _messages_to_prompt(messages: list) -> str:
     return "\n".join(lines)
 
 
+def _ensure_local_ollama(base: str, timeout: float = 100.0) -> bool:
+    """Start the ephemeral backend when Ruby is launched outside start-ruby.sh."""
+    try:
+        with urllib.request.urlopen(base + "/api/tags", timeout=2):
+            return True
+    except Exception:
+        pass
+    helper = ""
+    for cand in (os.path.expanduser("~/.local/bin/ruby-ollama-up"),
+                 os.path.join(os.path.dirname(os.path.abspath(__file__)), "ruby-ollama-up")):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            helper = cand
+            break
+    if not helper:
+        return False
+    try:
+        subprocess.run([helper], capture_output=True, text=True, timeout=timeout,
+                       env={**os.environ, "RUBY_OLLAMA_BASE_URL": base})
+    except Exception:
+        return False
+    try:
+        with urllib.request.urlopen(base + "/api/tags", timeout=3):
+            return True
+    except Exception:
+        return False
+
+
 def _ollama_chat(model, messages, tools, timeout=30, max_tokens=500):
     # Local backend uses /api/generate: Ollama's /api/chat returns empty content
     # for the Inkling GGUF (done_reason=stop, eval_count~1); /api/generate with a
@@ -1076,6 +1103,7 @@ def _ollama_chat(model, messages, tools, timeout=30, max_tokens=500):
     timeout = 120 if (not timeout or timeout < 60) else timeout
     base = (os.environ.get("RUBY_OLLAMA_BASE_URL") or "http://127.0.0.1:11435").rstrip("/")
     url = base + "/api/generate"
+    _ensure_local_ollama(base)
     system_text = "\n".join(
         str(m.get("content") or "") for m in (messages or [])
         if str(m.get("role") or "").lower() == "system").strip()

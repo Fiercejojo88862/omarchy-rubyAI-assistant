@@ -68,7 +68,7 @@ SPEAK	Docker isn't responding — the daemon may be down.
 HANDLER	docker
 
 ## volume 30
-LLM	qwen2.5:3b
+LLM	qwen2.5:1.5b
 
 ## mute
 POPUP	Ruby	Muted.
@@ -140,19 +140,19 @@ SPEAK	Typed.
 HANDLER	dictation
 
 ## go to workspace 2
-LLM	qwen2.5:3b
+LLM	qwen2.5:1.5b
 
 ## make it floating
-LLM	qwen2.5:3b
+LLM	qwen2.5:1.5b
 
 ## move this to workspace 4
-LLM	qwen2.5:3b
+LLM	qwen2.5:1.5b
 
 ## close this window
-LLM	qwen2.5:3b
+LLM	qwen2.5:1.5b
 
 ## fullscreen
-LLM	qwen2.5:3b
+LLM	qwen2.5:1.5b
 
 ## close my browser
 POPUP	Ruby	I don't see browser open.
@@ -247,7 +247,7 @@ SPEAK	Screenshot saved.
 HANDLER	screenshot
 
 ## check my battery
-LLM	qwen2.5:3b
+LLM	qwen2.5:1.5b
 
 ## disk space
 POPUP	Disk	/ : <disk>
@@ -276,7 +276,7 @@ SPEAK	Night light on.
 HANDLER	display
 
 ## brightness 40
-LLM	qwen2.5:3b
+LLM	qwen2.5:1.5b
 
 ## set up unity
 LAUNCH	unityhub

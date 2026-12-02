@@ -67,6 +67,13 @@ ensure_model() {
     echo "start-ruby: building custom model ${MODEL} from ruby-inkling.Modelfile..."
     docker exec "$CONTAINER_NAME" ollama create "$MODEL" -f /ruby-inkling.Modelfile
   fi
+  # Router needs a small instruct model: the conversational model reasons out
+  # loud and cannot return strict JSON, so keep one available in the cache.
+  local router="${RUBY_ROUTER_MODEL:-qwen2.5:1.5b}"
+  if ! docker exec "$CONTAINER_NAME" ollama list 2>/dev/null | awk 'NR > 1 { print $1 }' | grep -qx "$router"; then
+    echo "start-ruby: pulling router model ${router}..."
+    docker exec "$CONTAINER_NAME" ollama pull "$router" || true
+  fi
 }
 
 start_ollama

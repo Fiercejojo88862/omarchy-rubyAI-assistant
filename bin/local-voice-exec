@@ -4098,6 +4098,72 @@ def _local_ollama_model() -> str:
     return (os.environ.get("RUBY_OLLAMA_MODEL") or conf.get("OLLAMA_MODEL") or "ruby-inkling").strip() or "ruby-inkling"
 
 
+def _router_model() -> str:
+    """Fast non-reasoning model for the intent router.
+
+    The conversational model (ruby-inkling) reasons out loud, so it is useless
+    for the router's strict-JSON job; that needs a small instruct model.
+    """
+    conf: dict[str, str] = {}
+    try:
+        for line in (CONFIG_DIR / "voice.conf").read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            conf[key.strip().upper()] = val.strip()
+    except OSError:
+        pass
+    return (os.environ.get("RUBY_ROUTER_MODEL") or conf.get("ROUTER_MODEL")
+            or conf.get("OLLAMA_ROUTER_MODEL") or "qwen2.5:1.5b").strip() or "qwen2.5:1.5b"
+
+
+def _ollama_base() -> str:
+    """Base URL of the local backend: env > voice.conf > ephemeral container."""
+    conf: dict[str, str] = {}
+    try:
+        for line in (CONFIG_DIR / "voice.conf").read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            conf[key.strip().upper()] = val.strip()
+    except OSError:
+        pass
+    base = (os.environ.get("RUBY_OLLAMA_BASE_URL")
+            or conf.get("RUBY_OLLAMA_BASE_URL")
+            or "http://127.0.0.1:11435")
+    return base.rstrip("/")
+
+
+def _ensure_local_ollama(timeout: float = 100.0) -> bool:
+    """Start the ephemeral backend on demand (never fail just because it is down)."""
+    base = _ollama_base()
+    try:
+        with urllib.request.urlopen(base + "/api/tags", timeout=2):
+            return True
+    except Exception:
+        pass
+    helper = ""
+    for cand in (Path.home() / ".local/bin/ruby-ollama-up",
+                 Path(__file__).resolve().parent / "ruby-ollama-up"):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            helper = str(cand)
+            break
+    if not helper:
+        return False
+    try:
+        subprocess.run([helper], capture_output=True, text=True, timeout=timeout,
+                       env={**os.environ, "RUBY_OLLAMA_BASE_URL": base})
+    except Exception:
+        return False
+    try:
+        with urllib.request.urlopen(base + "/api/tags", timeout=3):
+            return True
+    except Exception:
+        return False
+
+
 _ANSWER_RULE = (
     "Think silently if you must, then finish with one final line that starts with "
     "'ANSWER:' followed by only the spoken reply, in plain language. "
@@ -4140,9 +4206,11 @@ def _ollama_chat_messages(messages: list[dict], *, max_tokens: int = 300, timeou
     """Local Q&A via Ollama with full message history."""
     if REHEARSAL:
         return None
+    # Start the ephemeral backend if this entry point never did (push-to-talk).
+    _ensure_local_ollama()
     timeout = 120 if (not timeout or timeout < 60) else timeout
     model = _local_ollama_model()
-    base = (os.environ.get("RUBY_OLLAMA_BASE_URL") or "http://127.0.0.1:11435").rstrip("/")
+    base = _ollama_base()
     system_text = "\n".join(
         str(m.get("content") or "") for m in (messages or [])
         if str(m.get("role") or "").lower() == "system").strip()
@@ -4786,8 +4854,11 @@ _MOOD_TINT = {
 
 _mood_line = _MOOD_TINT.get(_get_mood(), "")
 
+# Same local backend as the rest of Ruby: the ephemeral container (11435) and
+# the configured model. The host Ollama (11434) is not used — it has no models,
+# which surfaced as "Ollama not running: Not found" (HTTP 404).
 payload = {
-    "model": "qwen2.5:3b",
+    "model": _router_model(),
     "keep_alive": "30m",  # stay loaded between commands: 0.5s, not 5s reload
     "messages": [
         {"role": "system", "content": system_prompt + ("\n" + _mood_line if _mood_line else "")},
@@ -4822,15 +4893,17 @@ try:
         # which sentences need the LLM.
         print(f"LLM\t{payload['model']}")
         sys.exit(0)
+    _ensure_local_ollama()
     req = urllib.request.Request(
-        "http://127.0.0.1:11434/api/chat",
+        _ollama_base() + "/api/chat",
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with urllib.request.urlopen(req, timeout=45) as resp:
         data = json.loads(resp.read().decode("utf-8"))
-        content = data["message"]["content"]
-        # Ollama sometimes wraps json in markdown fences
+        content = (data.get("message") or {}).get("content") or ""
+        # Ollama sometimes wraps json in markdown fences, and a reasoning model
+        # may emit prose before the object; fall back to the first {...} block.
         if "```" in content:
             content = re.search(r"\{.*\}", content, re.DOTALL).group(0) if re.search(r"\{.*\}", content, re.DOTALL) else content
         res = json.loads(content)
@@ -5005,6 +5078,7 @@ try:
             _confirm(notify)
 
 except urllib.error.URLError as e:
-    subprocess.run(["notify-send", "-t", "3000", f"{_NAME} Error", f"Ollama not running: {e.reason}"], check=False)
+    subprocess.run(["notify-send", "-t", "4000", f"{_NAME} Error",
+                    f"Local model backend unreachable: {e.reason}"], check=False)
 except Exception as e:
     subprocess.run(["notify-send", "-t", "3000", f"{_NAME} Error", str(e)[:300]], check=False)

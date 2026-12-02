@@ -58,3 +58,10 @@ WHISPER_EXTRA_ARGS=
 # VISION_MODEL: local Ollama vision model used when no cloud vision model is
 # configured. Pull one first: ollama pull qwen2.5vl:3b
 VISION_MODEL=qwen2.5vl:3b
+
+# --- Local models (ephemeral ruby-ollama container) ---
+# Chat model used for free-form answers.
+OLLAMA_MODEL=ruby-inkling
+# Small instruct model for the intent router (strict JSON).
+ROUTER_MODEL=qwen2.5:1.5b
+RUBY_OLLAMA_BASE_URL=http://127.0.0.1:11435

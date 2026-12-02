@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# ruby-ollama-down — stop Ruby's ephemeral Ollama backend.
+#
+#   ruby-ollama-down            stop now (ignores idleness)
+#   ruby-ollama-down --idle 15  stop only if unused for 15 minutes (timer entry)
+set -euo pipefail
+
+CONTAINER="${RUBY_OLLAMA_CONTAINER:-ruby-ollama-temp}"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/voice-assistant"
+STAMP="$STATE_DIR/ollama-last-used"
+
+case "${1:-}" in
+--idle)
+    mins="${2:-15}"
+    [[ "$mins" =~ ^[0-9]+$ ]] || { echo "Usage: ruby-ollama-down --idle <minutes>" >&2; exit 1; }
+    docker container inspect "$CONTAINER" >/dev/null 2>&1 || exit 0
+    # Only reap containers this project started on demand; a container started by
+    # start-ruby.sh for an active session must never be killed mid-conversation.
+    [[ "$(docker inspect -f '{{index .Config.Labels "ruby.ephemeral"}}' "$CONTAINER" 2>/dev/null)" == "1" ]] || exit 0
+    if [[ -f $STAMP ]]; then
+        last="$(cat "$STAMP" 2>/dev/null || echo 0)"
+        [[ "$last" =~ ^[0-9]+$ ]] || last=0
+        now="$(date +%s)"
+        ((now - last < mins * 60)) && exit 0
+    fi
+    docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+    ;;
+"" | --stop)
+    docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+    ;;
+*)
+    echo "Usage: ruby-ollama-down [--idle <minutes>]" >&2
+    exit 1
+    ;;
+esac
+exit 0

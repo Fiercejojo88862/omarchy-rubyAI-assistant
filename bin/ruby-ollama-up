@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# ruby-ollama-up — make sure Ruby's ephemeral Ollama backend is running.
+#
+# The backend is a throwaway Docker container with the model cache mounted, so
+# nothing is installed on the host. start-ruby.sh starts one for its own run;
+# this script exists for every other entry point (push-to-talk, the app, the
+# intent classifier) so Ruby never fails with "Ollama not running".
+#
+# Idempotent and cheap: if the backend already answers, it just records the
+# last-used time and exits. ruby-ollama-down --idle N stops it after idleness.
+set -euo pipefail
+
+BASE="${RUBY_OLLAMA_BASE_URL:-http://127.0.0.1:11435}"
+CONTAINER="${RUBY_OLLAMA_CONTAINER:-ruby-ollama-temp}"
+CACHE="${RUBY_OLLAMA_CACHE:-$HOME/.cache/ruby-ollama}"
+IMAGE="${RUBY_OLLAMA_IMAGE:-ollama/ollama:latest}"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/voice-assistant"
+STAMP="$STATE_DIR/ollama-last-used"
+WAIT_SECS="${RUBY_OLLAMA_WAIT:-90}"
+# Small instruct model for the intent router (strict JSON, no reasoning).
+ROUTER_MODEL="${RUBY_ROUTER_MODEL:-qwen2.5:1.5b}"
+
+host_port() {
+    local hp="${BASE#*://}"
+    hp="${hp%%/*}"
+    printf '%s\n' "${hp##*:}"
+}
+
+probe() { curl -sf -m 2 "$BASE/api/tags" >/dev/null 2>&1; }
+
+ensure_router_model() {
+    [[ -n $ROUTER_MODEL ]] || return 0
+    docker container inspect "$CONTAINER" >/dev/null 2>&1 || return 0
+    if docker exec "$CONTAINER" ollama list 2>/dev/null |
+        awk 'NR > 1 { print $1 }' | grep -qx "$ROUTER_MODEL"; then
+        return 0
+    fi
+    docker exec "$CONTAINER" ollama pull "$ROUTER_MODEL" >/dev/null 2>&1 || true
+}
+
+mark_used() {
+    mkdir -p "$STATE_DIR"
+    date +%s >"$STAMP" 2>/dev/null || true
+}
+
+if probe; then
+    mark_used
+    ensure_router_model
+    exit 0
+fi
+
+command -v docker >/dev/null 2>&1 || {
+    echo "ruby-ollama-up: docker not available" >&2
+    exit 1
+}
+
+PORT="$(host_port)"
+mkdir -p "$CACHE"
+
+# Reuse the container if it already exists; recreate only when it cannot run.
+if docker container inspect "$CONTAINER" >/dev/null 2>&1; then
+    if [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null)" != "true" ]]; then
+        docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+    fi
+fi
+
+if ! docker container inspect "$CONTAINER" >/dev/null 2>&1; then
+    docker run -d --name "$CONTAINER" --rm \
+        --label ruby.ephemeral=1 \
+        -p "127.0.0.1:${PORT}:11434" \
+        -v "$CACHE:/root/.ollama" \
+        --pull never "$IMAGE" >/dev/null
+fi
+
+deadline=$((SECONDS + WAIT_SECS))
+while ((SECONDS < deadline)); do
+    if probe; then
+        mark_used
+        ensure_router_model
+        exit 0
+    fi
+    sleep 1
+done
+
+echo "ruby-ollama-up: backend did not become ready on $BASE" >&2
+exit 1

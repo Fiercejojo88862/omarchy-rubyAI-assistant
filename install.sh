@@ -147,7 +147,7 @@ doctor() {
     done
 
     info "Ruby files"
-    for f in local-voice local-voice-exec local-voice-tts local-voice-wake ruby-engine; do
+    for f in local-voice local-voice-exec local-voice-tts local-voice-wake ruby-engine ruby-ollama-up ruby-ollama-down; do
         if [[ -x "$BIN/$f" ]]; then ok "$BIN/$f"; else fail "$BIN/$f missing"; bad=$((bad+1)); fi
     done
     for f in voice persona wake cloud calendar weather translate watcher integrations; do

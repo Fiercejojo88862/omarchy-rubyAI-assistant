@@ -13,7 +13,7 @@ VOICE_MODEL=~/.local/share/piper/en_GB-cori-high.onnx
 VOICE_ENGINE=edge
 VOICE_EDGE_VOICE=ja-JP-NanamiNeural
 VOICE_EDGE_PITCH=+35Hz
-VOICE_EDGE_RATE=-5%
+VOICE_EDGE_RATE=-15%
 VOICE_EDGE_VOLUME=+0%
 
 # Piper length-scale: lower = faster, higher = slower (1.0 = model default).

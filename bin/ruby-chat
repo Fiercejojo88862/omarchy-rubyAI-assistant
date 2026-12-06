@@ -473,6 +473,7 @@ def _memory_add(user: str) -> None:
             mem.add_entry(fact, tag="relationship", source="ruby-chat", embed=False)
         except Exception:
             pass
+    # hard cap so memory extraction can never sink a reply
 
 
 def _extract_facts(user_msg: str) -> list[str]:

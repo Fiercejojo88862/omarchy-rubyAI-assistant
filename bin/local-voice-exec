@@ -1661,14 +1661,39 @@ def _handle_media(norm: str) -> bool:
         _run(["playerctl", "previous"])
         _confirm("Previous track.")
         return True
-    if "timer" not in norm and re.search(r"\b(pause|play|resume|stop).*(video|music|song|track|playback|it|this)\b|\b(pause|resume|play)\b", norm):
-        if not _players():
-            _confirm("Nothing is playing right now.")
+    if "timer" not in norm:
+        wants_pause = bool(re.search(r"\bpause\b", norm))
+        wants_resume = bool(re.search(r"\b(resume|unpause)\b", norm))
+        combined = re.search(r"\b(pause|play|resume|stop).*(video|music|song|track|playback|it|this)\b", norm)
+        # Standalone verbs: bare "pause"/"resume"/"play". "play a song" is NOT a
+        # pause/resume request and must fall through to real playback handling.
+        standalone = bool(re.fullmatch(r"(pause|resume|unpause|play|resume it|pause it|unpause it)", norm))
+        if wants_pause or wants_resume or combined or standalone:
+            if not _players():
+                _confirm("Nothing is playing right now.")
+                return True
+            if wants_pause and not wants_resume:
+                _run(["playerctl", "pause"])
+                _confirm("Paused." if _media_state() == "paused" else "I sent pause, but it may still be going.")
+            elif (wants_resume or (standalone and norm.startswith("play")) or
+                  (combined and not wants_pause)) and not wants_pause:
+                _run(["playerctl", "play"])
+                _confirm("Resumed." if _media_state() == "playing" else "I sent play, but I can't confirm it started.")
+            else:
+                # Explicit pause intent wins; never blindly toggle into "unpause".
+                _run(["playerctl", "pause" if wants_pause else "play-pause"])
+                _confirm("Paused." if wants_pause else "Done.")
             return True
-        _run(["playerctl", "play-pause"])
-        _confirm("Done.")
-        return True
     return False
+
+
+def _media_state() -> str:
+    """Current playerctl status: playing | paused | stopped | ""."""
+    out = _run(["playerctl", "status"], timeout=3).strip().lower()
+    for s in ("playing", "paused", "stopped"):
+        if s in out:
+            return s
+    return ""
 
 
 def _handle_display(norm: str) -> bool:
@@ -4442,9 +4467,11 @@ def _ollama_chat_messages(messages: list[dict], *, max_tokens: int = 300, timeou
 
 
 _QA_SYSTEM = (
-    "You are {name}, a helpful, intelligent voice assistant on the user's Linux desktop. "
-    "Give clear, accurate, useful answers in natural spoken language (about 2-5 short sentences). "
+    "You are {name}, a helpful, intelligent, lively voice assistant on the user's Linux desktop. "
+    "Give clear, accurate, useful answers in natural spoken language (about 2-4 short sentences). "
     "Be specific and informative, not vague. Use conversation history for follow-ups and pronouns. "
+    "Be warm, upbeat, playful and fun: vary your phrasing, keep a light touch of humor when it fits, "
+    "never sound robotic, dry, lecturing or repetitive. Never sacrifice accuracy for charm. "
     "If you are unsure, say so briefly and offer the best helpful guidance. "
     "No markdown, no bullet lists, no URLs, no code blocks."
 )
@@ -4452,6 +4479,10 @@ _QA_SYSTEM = (
 
 def _personality_prompt(*, include_interests: bool = True) -> str:
     parts = []
+    if _AFFECTION != "none":
+        parts.append("Personality: lively, fun, and genuinely enthusiastic. Be warm and expressive, "
+                     "vary your wording, light jokes when they fit, never dry, terse, robotic or lecturing; "
+                     "keep it natural and conversational.")
     if _AFFECTION == "loving":
         parts.append("Tone: warm, caring, devoted, and affectionate toward the user. "
                      "Show genuine care and fondness in a tasteful, supportive way.")

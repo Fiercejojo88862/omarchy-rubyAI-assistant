@@ -411,6 +411,18 @@ Type=Application
 Categories=Office;Calendar;
 StartupNotify=true
 EOF
+cat > "$APP_DIR/ruby-chat.desktop" <<EOF
+[Desktop Entry]
+Name=Ruby Chat
+Comment=Text and chat with Ruby — she remembers you across sessions
+Exec=$BIN/ruby-chat
+Icon=ruby-engine
+Terminal=false
+Type=Application
+Categories=Network;Chat;
+Keywords=ruby;chat;ai;assistant;omarchy;memory;relationship;
+StartupNotify=true
+EOF
 cat > "$APP_DIR/ruby-engine.desktop" <<EOF
 [Desktop Entry]
 Name=Ruby Engine

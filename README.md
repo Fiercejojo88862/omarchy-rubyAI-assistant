@@ -19,6 +19,14 @@ Press **Insert** to talk (push-to-talk), or say **“Hey Ruby”** for hands-fre
 - **Local speech pipeline:** Whisper (`whisper-cli`) for STT and Piper for offline TTS (customizable voice/timing in `voice.conf` / Ruby Engine).
 - **Websites open without the brain:** "open bing.com", "go to github.com", "open google", or a bare "reddit.com" go straight to the browser (~100 ms, works with the LLM down). Spoken "dot" becomes a dot, bare domains and IPs work, and the running browser is reused — resolved from its actual process, so a `firefox-nightly` session gets the tab instead of a different `firefox` profile. Well-known names (`google`, `github`, `wikipedia`, `gmail`, `maps` → OpenStreetMap, …) are in `SITE_ALIASES`; a real app of the same name still wins ("open spotify" launches the app).
 
+### Ruby Chat app (`bin/ruby-chat`, separate from Ruby Engine)
+
+- **Not the settings app.** `ruby-chat` is a **text + chat app** for talking with Ruby and **building a relationship**; `ruby-engine` is the separate settings app. Launcher `Ruby Chat`, or `ruby-chat`. `ruby-chat --cli` (text REPL, no display), `ruby-chat --say "…"`. GTK4/Adwaita, falls back to CLI. `applications/ruby-chat.desktop` installed.
+- **Remembers stuff.** Long-term memory = `ruby_memory` SQLite `~/.local/share/voice-assistant/memory.db`, shared with voice Ruby. `ruby-chat` auto-extracts **durable facts about you** (name, age, role, likes, plans…) and saves them; memory + relationship are injected into context. Explicit `/remember <fact>`, `/forget`-safe, `/memory`. Nothing cloud; no invention.
+- **Relationship.** `~/.local/state/voice-assistant/relationship.json`: name, first/last chat, turn count, notes, topics, favorites. `/name <n>`, `/relationship`. Chat history `ruby-chat.json`. `/clear` clears chat but keeps memory.
+- **Brain chain** same as Ruby: `ruby-inkling` → `llama3.2:3b` (`RUBY_LLM_FALLBACK_MODEL`); local Ollama; primary English; track names verbatim. 
+- Slash: `/remember /name /memory /relationship /clear /quit`.
+
 ### LLM fallback chain (inkling → llama3 → local voice)
 
 - **`OLLAMA_MODEL=ruby-inkling` first ("when possible").** `qwen2.5:1.5b` intent router separate.

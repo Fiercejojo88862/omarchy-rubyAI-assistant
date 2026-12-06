@@ -1,0 +1,544 @@
+#!/usr/bin/env python3
+"""Ruby Chat — a text conversation app for Ruby AI, separate from Ruby Engine.
+
+Ruby Engine is the *settings* app; this is a chat window. You type, she replies,
+and she remembers you across sessions.
+
+  * chat history   ~/.local/state/voice-assistant/ruby-chat.json
+  * relationship   ~/.local/state/voice-assistant/relationship.json
+  * long-term mem  ~/.local/share/voice-assistant/memory.db (ruby_memory, shared
+                   with voice Ruby: "remember that …", notes, search, FTS)
+
+Model chain: ruby-inkling first, llama3.2:3b fallback, local-voice…; nothing
+cloud; primary language English; track names not translated.
+
+Usage:
+  ruby-chat                launch the app
+  ruby-chat --cli          plain text REPL (no display needed)
+  ruby-chat --say "text"   one shot, print answer, exit
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state")) / "voice-assistant"
+CHAT_FILE = STATE_DIR / "ruby-chat.json"
+REL_FILE = STATE_DIR / "relationship.json"
+CONFIG_DIR = Path.home() / ".config" / "voice-assistant"
+NAME = os.environ.get("RUBY_NAME") or os.environ.get("ASSISTANT_NAME") or "Ruby"
+
+MAX_TURNS = 40
+
+_ANSWER_RULE = ("Think silently if you must, then finish with one final line that starts with "
+    "'ANSWER:' followed by only the spoken reply. Never add anything after that line.")
+
+CHAT_SYSTEM = (
+    "You are {name}, a warm, lively, fun conversational companion who is building a "
+    "real relationship with the user. Primary language is always English. "
+    "Speak naturally; be specific and honest; remember and use what you know about "
+    "the user; never invent facts about them. Keep replies conversational but not bloated."
+)
+
+# --------------------------------------------------------------------------- #
+def _conf() -> dict:
+    out: dict[str, str] = {}
+    try:
+        for line in (CONFIG_DIR / "voice.conf").read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, _, v = line.partition("=")
+            out[k.strip().upper()] = v.strip().strip("'\"")
+    except OSError:
+        pass
+    return out
+
+
+def _ollama_base() -> str:
+    conf = _conf()
+    base = (os.environ.get("RUBY_OLLAMA_BASE_URL") or conf.get("RUBY_OLLAMA_BASE_URL")
+            or "http://127.0.0.1:11435")
+    return base.rstrip("/")
+
+
+def _primary_model() -> str:
+    conf = _conf()
+    return (os.environ.get("RUBY_OLLAMA_MODEL") or conf.get("OLLAMA_MODEL")
+            or "ruby-inkling").strip() or "ruby-inkling"
+
+
+def _fallback_model() -> str:
+    conf = _conf()
+    return (os.environ.get("RUBY_LLM_FALLBACK_MODEL") or conf.get("RUBY_LLM_FALLBACK_MODEL")
+            or "llama3.2:3b").strip() or "llama3.2:3b"
+
+
+def _ensure_backend(timeout: float = 120.0) -> bool:
+    base = _ollama_base()
+    try:
+        with urllib.request.urlopen(base + "/api/tags", timeout=2):
+            return True
+    except Exception:
+        pass
+    helper = HERE / "ruby-ollama-up"
+    if not helper.is_file():
+        helper = Path.home() / ".local/bin/ruby-ollama-up"
+    if not helper.is_file():
+        return False
+    try:
+        subprocess.run([str(helper)], capture_output=True, timeout=timeout,
+                       env={**os.environ, "RUBY_OLLAMA_BASE_URL": base})
+    except Exception:
+        return False
+    try:
+        with urllib.request.urlopen(base + "/api/tags", timeout=3):
+            return True
+    except Exception:
+        return False
+
+
+def _memory_module():
+    try:
+        spec = importlib.util.spec_from_file_location("ruby_memory", HERE / "ruby_memory.py")
+        mod = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
+
+
+# --------------------------------------------------------------------------- #
+def load_history() -> list[dict]:
+    try:
+        data = json.loads(CHAT_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def save_history(hist: list[dict]) -> None:
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        CHAT_FILE.write_text(json.dumps(hist[-MAX_TURNS:], ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def load_relationship() -> dict:
+    rel = {"name": "", "first_chat": "", "last_chat": "", "turns": 0,
+           "notes": "", "topics": [], "favorite_things": ""}
+    try:
+        data = json.loads(REL_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            rel.update(data)
+    except (OSError, ValueError):
+        pass
+    return rel
+
+
+def save_relationship(rel: dict) -> None:
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        REL_FILE.write_text(json.dumps(rel, ensure_ascii=False, indent=1), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def relationship_block(rel: dict) -> str:
+    bits = []
+    if rel.get("name"):
+        bits.append(f"The user's name is {rel['name']}.")
+    if rel.get("first_chat"):
+        bits.append(f"You've known them since {rel['first_chat'][:10]}.")
+    if rel.get("turns"):
+        bits.append(f"You've had {rel['turns']} conversations with them.")
+    if rel.get("notes"):
+        bits.append(f"What you remember about them: {rel['notes']}")
+    if rel.get("favorite_things"):
+        bits.append(f"They like: {rel['favorite_things']}.")
+    if rel.get("topics"):
+        bits.append("Recent topics: " + ", ".join(str(t) for t in rel["topics"][-8:]) + ".")
+    return " ".join(bits)
+
+
+def memory_block(query: str) -> str:
+    mem = _memory_module()
+    if mem is None:
+        return ""
+    try:
+        mem.init_db()
+    except Exception:
+        pass
+    try:
+        hits = mem.search_memory(query, limit=4) if query else []
+    except Exception:
+        hits = []
+    try:
+        always = mem.recent_entries(tag="relationship", limit=12)
+    except Exception:
+        always = []
+    # Only relationship facts + relevant hits; never inject random noise,
+    # smoke-test notes, or unrelated entries from the shared memory.db.
+    hits = [h for h in hits if (h.get("tag", "") or "").strip().lower() not in ("#test", "#car", "")
+            and len((h.get("content") or "").strip()) > 8]
+    lines = []
+    seen = set()
+    for e in list(always) + list(hits):
+        try:
+            text = (e.get("content") or "").strip()
+        except Exception:
+            text = ""
+        if text and text not in seen:
+            seen.add(text)
+            lines.append(f"- {text}")
+    return ("\nWhat you remember about this person (use it, don't recite it):\n" + "\n".join(lines[:12])) if lines else ""
+
+
+def _extract_answer(text: str) -> str:
+    """Text after the LAST 'ANSWER:' marker (tolerates it mid-line + extra text)."""
+    text = (text or "").strip()
+    idx = text.rfind("ANSWER:")
+    if idx != -1:
+        return text[idx + len("ANSWER:"):].strip()
+    return text
+
+
+def _llm_raw(messages: list[dict], max_tokens: int = 600, timeout: float = 120.0) -> str | None:
+    """Ollama without the ANSWER protocol — for structured extraction."""
+    _ensure_backend(timeout=timeout)
+    system = "\n".join(str(m.get("content") or "") for m in messages
+                       if str(m.get("role") or "").lower() == "system").strip()
+    prompt = "\n".join(f"User: {m.get('content','')}" for m in messages
+                        if str(m.get("role") or "").lower() == "user")
+    base = _ollama_base()
+    for model in [_primary_model(), _fallback_model()]:
+        payload = json.dumps({"model": model, "stream": False, "system": system, "prompt": prompt,
+                              "options": {"temperature": 0.1, "num_predict": max_tokens}}).encode()
+        req = urllib.request.Request(base + "/api/generate", data=payload, headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            if (data.get("response") or "").strip():
+                return data["response"].strip()
+        except Exception:
+            continue
+    return None
+
+
+def _llm(messages: list[dict], max_tokens: int = 600, timeout: float = 120.0) -> str | None:
+    _ensure_backend(timeout=timeout)
+    system = ("\n".join(str(m.get("content") or "") for m in messages
+                       if str(m.get("role") or "").lower() == "system").strip()
+              + "\n\n" + _ANSWER_RULE)
+    turns = [m for m in messages if str(m.get("role") or "").lower() != "system"]
+    prompt = "\n".join(
+        f"{'User' if m.get('role') == 'user' else 'Ruby'}: {m.get('content','')}" for m in turns
+    ) + "\nRuby:"
+    base = _ollama_base()
+    for model in [_primary_model(), _fallback_model()]:
+        payload = json.dumps({
+            "model": model, "stream": False, "system": system, "prompt": prompt,
+            "options": {"temperature": 0.7, "num_predict": max_tokens},
+        }).encode("utf-8")
+        req = urllib.request.Request(base + "/api/generate", data=payload,
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            text = (data.get("response") or "").strip()
+            if text:
+                return _extract_answer(text) or None
+        except Exception:
+            continue
+    return None
+
+
+# --------------------------------------------------------------------------- #
+def ask(text: str, *, history: list[dict] | None = None, relationship: dict | None = None) -> str:
+    text = (text or "").strip()
+    if not text:
+        return ""
+    rel = relationship if relationship is not None else load_relationship()
+    hist = history if history is not None else load_history()
+    system = CHAT_SYSTEM.format(name=NAME)
+    rb = relationship_block(rel)
+    if rb:
+        system += "\n" + rb
+    system += memory_block(text)
+    messages = [{"role": "system", "content": system}]
+    messages += [m for m in hist[-MAX_TURNS:] if m.get("role") in ("user", "assistant")]
+    messages.append({"role": "user", "content": text})
+    ans = _llm(messages)
+    return ans or "Sorry, I can't reach my brain right now — try again in a moment."
+
+
+def record_turn(user: str, assistant: str) -> None:
+    hist = load_history()
+    hist.append({"role": "user", "content": user[:2000], "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
+    hist.append({"role": "assistant", "content": assistant[:2000], "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
+    save_history(hist)
+    rel = load_relationship()
+    now = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    if not rel.get("first_chat"):
+        rel["first_chat"] = now
+    rel["last_chat"] = now
+    rel["turns"] = int(rel.get("turns", 0)) + 1
+    topics = rel.get("topics") or []
+    save_relationship(rel)
+    _memory_add(user)
+
+
+def _memory_add(user: str) -> None:
+    """Remember stable facts the user shares (name, likes, plans, …)."""
+    mem = _memory_module()
+    if mem is None or not user.strip():
+        return
+    try:
+        mem.init_db()
+    except Exception:
+        pass
+    for fact in _extract_facts(user):
+        try:
+            mem.add_entry(fact, tag="relationship", source="ruby-chat", embed=False)
+        except Exception:
+            pass
+
+
+def _extract_facts(user_msg: str) -> list[str]:
+    """Pull durable, verifiable facts about the user. Never invent; empty if none."""
+    m = (user_msg or "").strip()
+    if len(m) < 6:
+        return []
+    # Cheap local filters first; skip questions / commands / pure chit-chat.
+    low = m.lower()
+    if low.startswith(("/", "what", "how", "why", "when", "where", "who", "can", "do ", "did", "is ", "are ", "tell me")) and m.endswith("?"):
+        return []
+    # Only call the model for plausible statements of fact.
+    trigger = ("i am", "i'm", "my name", "i like", "i love", "i hate", "i prefer", "i work",
+               "i live", "i study", "i have", "i'm ", "i go", "my favorite", "my favourite",
+               "i drive", "i own", "i need", "remember", "call me", "i used to", "i don't")
+    if not any(k in low for k in trigger):
+        return []
+    out = _llm_raw([
+        {"role": "system", "content":
+            "Extract stable facts about the USER from their message. One short fact per line, "
+            "no bullets, no invention, no meta-commentary, max 4. If none, output exactly NONE."},
+        {"role": "user", "content": m[:600]},
+    ], max_tokens=150)
+    if not out or out.strip().upper() == "NONE" or "NONE" in out.upper().splitlines():
+        return []
+    facts = []
+    bad = ("need", "ensure", "note:", "the user asks", "output", "provide", "final answer",
+           "answer:", "extract", "stable fact", "no invention", "max 4", "one short", "then the lines", "message")
+    for line in out.splitlines():
+        line = line.strip(" -•\t\"'").strip()
+        low = line.lower()
+        if not line or line.upper() == "NONE" or len(line) < 5 or line.lower() == m.lower():
+            continue
+        if any(low.startswith(b) or b in low[:24] for b in bad):
+            continue
+        facts.append(line[:300])
+    return facts[:4]
+
+
+def remember(fact: str, tag: str = "relationship") -> bool:
+    mem = _memory_module()
+    if mem is None or not fact.strip():
+        return False
+    try:
+        mem.init_db()
+        mem.add_entry(fact.strip(), tag=tag, source="ruby-chat", embed=False)
+        return True
+    except Exception:
+        return False
+
+
+# --------------------------------------------------------------------------- #
+def _handle_command(line: str) -> str | None:
+    """Return a reply string for slash commands, or None to send as chat."""
+    if not line.startswith("/"):
+        return None
+    cmd, _, rest = line[1:].partition(" ")
+    cmd = cmd.lower()
+    rest = rest.strip()
+    if cmd in ("quit", "exit", "q"):
+        raise SystemExit(0)
+    if cmd == "remember":
+        return ("Got it, I'll remember that." if remember(rest)
+                else "I couldn't save that.")
+    if cmd == "name":
+        rel = load_relationship(); rel["name"] = rest; save_relationship(rel)
+        remember(f"The user's name is {rest}", tag="relationship")
+        return f"Okay, I'll call you {rest}."
+    if cmd == "memory":
+        mem = _memory_module(); out = []
+        if mem is not None:
+            try:
+                out = [e.get("content", "") for e in mem.recent_entries(limit=15)]
+            except Exception:
+                out = []
+        return "What I remember:\n" + "\n".join(f"- {o}" for o in out if o) if out else "Nothing saved yet."
+    if cmd == "relationship":
+        rel = load_relationship()
+        return relationship_block(rel) or "We're just getting started."
+    if cmd in ("clear", "reset"):
+        save_history([]); return "Chat cleared — but I still remember you."
+    return f"Unknown command /{cmd}."
+
+
+def repl() -> None:
+    print(f"{NAME} chat. /remember, /name, /memory, /relationship, /clear, /quit")
+    hist = load_history()
+    while True:
+        try:
+            line = input("you: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not line:
+            continue
+        reply = _handle_command(line)
+        if reply is None:
+            reply = ask(line, history=hist)
+            record_turn(line, reply)
+            hist = load_history()
+        print(f"{NAME}: {reply}\n")
+
+
+# --------------------------------------------------------------------------- #
+def main() -> int:
+    argv = sys.argv[1:]
+    if argv and argv[0] == "--say":
+        text = " ".join(argv[1:])
+        hist = load_history()
+        ans = ask(text, history=hist)
+        record_turn(text, ans)
+        print(ans)
+        return 0
+    if argv and argv[0] == "--cli":
+        repl(); return 0
+    if argv and argv[0] in ("--help", "-h"):
+        print(__doc__); return 0
+    return run_app()
+
+
+def run_app() -> int:
+    try:
+        import gi
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from gi.repository import Adw, Gtk, GLib  # noqa: F401
+    except Exception as exc:
+        print(f"Ruby Chat: GTK4/Adwaita unavailable ({exc}); falling back to --cli", file=sys.stderr)
+        repl(); return 0
+
+    class ChatWindow(Adw.ApplicationWindow):
+        def __init__(self, app):
+            super().__init__(application=app, title=f"{NAME} Chat", default_width=560, default_height=680)
+            self.hist = load_history()
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=8, margin_bottom=8, margin_start=8, margin_end=8)
+            self.set_content(box)
+
+            header = Adw.HeaderBar()
+            header.set_title_widget(Gtk.Label(label=f"{NAME} Chat"))
+            title_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            title_box.append(Gtk.Image.new_from_icon_name("face-smile-symbolic"))
+            title_box.append(Gtk.Label(label=f"{NAME} Chat"))
+            header.set_title_widget(title_box)
+            clear = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text="Clear chat (keeps memory)")
+            clear.connect("clicked", self.on_clear)
+            header.pack_end(clear)
+            box.append(header)
+
+            scrolled = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
+            self.list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=8, margin_bottom=8, margin_start=4, margin_end=4)
+            scrolled.set_child(self.list)
+            box.append(scrolled)
+            self.scrolled = scrolled
+
+            for m in self.hist[-20:]:
+                self.add_bubble(m.get("role", "user"), m.get("content", ""))
+
+            entry_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            self.entry = Gtk.Entry(hexpand=True, placeholder_text=f"Say something to {NAME}…  /remember to save a fact")
+            self.entry.connect("activate", self.on_send)
+            send = Gtk.Button(icon_name="document-send-symbolic", tooltip_text="Send")
+            send.connect("clicked", self.on_send)
+            entry_row.append(self.entry)
+            entry_row.append(send)
+            box.append(entry_row)
+
+        def add_bubble(self, role, text):
+            if not text:
+                return
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            label = Gtk.Label(label=text, wrap=True, xalign=0.0, selectable=True, max_width_chars=60)
+            label.add_css_class("body")
+            frame = Gtk.Frame()
+            inner = Gtk.Box(margin_top=8, margin_bottom=8, margin_start=10, margin_end=10)
+            inner.append(label)
+            frame.set_child(inner)
+            if role == "user":
+                frame.add_css_class("suggested-action")
+                row.set_halign(Gtk.Align.END)
+            else:
+                row.set_halign(Gtk.Align.START)
+            row.append(frame)
+            self.list.append(row)
+            GLib.idle_add(lambda: self.scrolled.set_vadjustment(Gtk.Adjustment(0, 0, 1e9, 0, 0, 0)) or False)
+
+        def on_clear(self, *_):
+            save_history([]); self.hist = []
+            child = self.list.get_first_child()
+            while child:
+                nxt = child.get_next_sibling()
+                self.list.remove(child)
+                child = nxt
+
+        def on_send(self, *_):
+            text = self.entry.get_text().strip()
+            if not text:
+                return
+            self.entry.set_text("")
+            self.add_bubble("user", text)
+            reply = _handle_command(text)
+            if reply is not None:
+                self.add_bubble("assistant", reply); return
+            self.add_bubble("assistant", f"{NAME} is thinking…")
+            # reply asynchronously so the UI stays responsive
+            import threading
+            def work():
+                ans = ask(text, history=self.hist)
+                record_turn(text, ans)
+                self.hist = load_history()
+                def paint():
+                    # replace the last "thinking" bubble
+                    last = self.list.get_last_child()
+                    if last:
+                        self.list.remove(last)
+                    self.add_bubble("assistant", ans)
+                GLib.idle_add(paint)
+            threading.Thread(target=work, daemon=True).start()
+
+    class ChatApp(Adw.Application):
+        def __init__(self):
+            super().__init__(application_id="omarchy.ruby-chat")
+        def do_activate(self, *_):
+            self.win = ChatWindow(self)
+            self.win.present()
+
+    app = ChatApp()
+    return app.run(sys.argv[1:] or [])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

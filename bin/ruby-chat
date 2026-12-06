@@ -362,11 +362,38 @@ def _llm_raw(messages: list[dict], max_tokens: int = 600, timeout: float = 120.0
     return None
 
 
+def _clean_reply(text: str) -> str:
+    """Hard guarantee the spoken reply has no protocol noise / meta reasoning.
+
+    No ANSWER protocol is used; `ruby-chat` does NOT inject `_ANSWER_RULE`.
+    Strip <reply>/<answer> tags, a leading `Ruby:`, and meta-reasoning lines;
+    keep the actual reply. `_extract_answer` is a safety net for any `ANSWER:`.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    raw = _extract_answer(raw)
+    raw = re.sub(r"</?(reply|answer|response|spoken)>", "", raw, flags=re.I)
+    raw = re.sub(r"^Ruby:\s*", "", raw.strip(), flags=re.I).strip()
+    meta = ("we need", "we should", "we must", "i need to", "the user", "memory extraction",
+            "need extract", "extract stable", "actually", "the prompt", "as ruby", "no markdown",
+            "answer:", "starts with", "spoken reply", "never add anything", "think silently",
+            "output only", "final line", "system prompt", "<reply>", "</reply>")
+    lines = raw.splitlines()
+    kept = [ln.strip() for ln in lines
+            if ln.strip() and not any(m in ln.lower() for m in meta)]
+    cleaned = "\n".join(kept).strip().strip("\"'").strip()
+    if cleaned:
+        return cleaned
+    # last non-empty line as a final fallback
+    non_empty = [ln.strip() for ln in lines if ln.strip()]
+    return (non_empty[-1].strip().strip("\"'").strip() if non_empty else raw)
+
+
 def _llm(messages: list[dict], max_tokens: int = 600, timeout: float = 120.0) -> str | None:
     _ensure_backend(timeout=timeout)
-    system = ("\n".join(str(m.get("content") or "") for m in messages
+    system = "\n".join(str(m.get("content") or "") for m in messages
                        if str(m.get("role") or "").lower() == "system").strip()
-              + "\n\n" + _ANSWER_RULE)
     turns = [m for m in messages if str(m.get("role") or "").lower() != "system"]
     prompt = "\n".join(
         f"{'User' if m.get('role') == 'user' else 'Ruby'}: {m.get('content','')}" for m in turns
@@ -384,7 +411,7 @@ def _llm(messages: list[dict], max_tokens: int = 600, timeout: float = 120.0) ->
                 data = json.loads(resp.read().decode("utf-8"))
             text = (data.get("response") or "").strip()
             if text:
-                return _extract_answer(text) or None
+                return _clean_reply(text) or None
         except Exception:
             continue
     return None

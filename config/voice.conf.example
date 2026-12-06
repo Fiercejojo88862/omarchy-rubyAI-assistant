@@ -7,14 +7,31 @@ VOICE_MODEL=~/.local/share/piper/en_GB-cori-high.onnx
 
 # --- Voice engine ---
 # edge  = Microsoft neural voice (online, needs `pip install --user edge-tts`).
-#         Default: a Japanese female voice reading English (light Japanese
-#         accent), pitched up for a young, cute delivery.
 # piper = offline Cori voice above. Used automatically if edge is unreachable.
+#
+# VOICE_PROFILE picks a preset (run `local-voice-tts --list`):
+#   teen     en-US-EmmaMultilingualNeural    +30Hz/+4% — about sixteen
+#   cute     en-US-AnaNeural                 cartoon-young child voice
+#   cute-gb  en-GB-MaisieNeural              British child voice
+#   bright   en-US-EmmaMultilingualNeural    young adult, cheerful
+#   warm     en-US-AvaMultilingualNeural     expressive adult
+#   piper    offline Cori (same as VOICE_ENGINE=piper)
+# All presets are English voices. Never use a ja-JP-* voice here: it has no
+# English phonemes, so English text comes out as Japanese gibberish no matter
+# what pitch/rate you apply.
+#
+# The VOICE_EDGE_* lines below are written by Ruby Engine to match the chosen
+# preset. If you set them by hand they override the preset, except when
+# VOICE_PROFILE is present — the named preset wins over stale values.
+VOICE_PROFILE=teen
 VOICE_ENGINE=edge
-VOICE_EDGE_VOICE=ja-JP-NanamiNeural
-VOICE_EDGE_PITCH=+35Hz
-VOICE_EDGE_RATE=-15%
+VOICE_EDGE_VOICE=en-US-EmmaMultilingualNeural
+VOICE_EDGE_PITCH=+30Hz
+VOICE_EDGE_RATE=+4%
 VOICE_EDGE_VOLUME=+0%
+# High-shelf sparkle at 3 kHz, in dB. 0 = neutral, 2 = bright/cute, 4+ = thin.
+# This is what makes the same voice read younger without going chipmunk.
+VOICE_EDGE_PRESENCE=2
 
 # Piper length-scale: lower = faster, higher = slower (1.0 = model default).
 RATE=1.02

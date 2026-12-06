@@ -147,9 +147,21 @@ doctor() {
     done
 
     info "Ruby files"
-    for f in local-voice local-voice-exec local-voice-tts local-voice-wake ruby-engine ruby-ollama-up ruby-ollama-down; do
+    for f in local-voice local-voice-exec local-voice-tts local-voice-wake ruby-engine ruby-ollama-up ruby-ollama-down ruby-voiceprint.py; do
         if [[ -x "$BIN/$f" ]]; then ok "$BIN/$f"; else fail "$BIN/$f missing"; bad=$((bad+1)); fi
     done
+    for f in ruby-language.py ruby-tts-edge.py; do
+        if [[ -x "$BIN/$f" ]]; then ok "$BIN/$f"; else fail "$BIN/$f missing"; bad=$((bad+1)); fi
+    done
+    if [[ -f "$HOME/.local/share/voxtype/models/ggml-large-v3-turbo.bin" \
+          || -f "$HOME/.local/share/whisper-models/ggml-large-v3-turbo.bin" ]]; then
+        ok "multilingual STT model ggml-large-v3-turbo"
+    else
+        warn "no multilingual whisper model (ggml-large-v3-turbo); Russian/Arabic/French/Spanish reading needs it"
+    fi
+    if have edge-tts; then ok "edge-tts (online voice)"; else
+        warn "edge-tts missing (VOICE_PROFILE presets fall back to Piper)"
+    fi
     for f in voice persona wake cloud calendar weather translate watcher integrations; do
         check_file "$CONF/$f.conf" "config $f.conf" || bad=$((bad+1))
     done
@@ -200,18 +212,28 @@ doctor() {
     else
         warn "ruby-watcher.service not enabled"
     fi
-    if ! have ollama; then
-        warn "ollama not installed (cloud brain or deterministic skills only)"
-    elif ollama list >/dev/null 2>&1; then
-        local omodel
-        omodel=$(conf_get "$CONF/cloud.conf" OLLAMA_MODEL qwen2.5:3b)
-        if ollama list | awk 'NR>1 {print $1}' | grep -qx "$omodel"; then
-            ok "Ollama model $omodel"
-        else
-            warn "Ollama model $omodel not pulled"
-        fi
+    if ! have docker; then
+        warn "docker missing (Ruby's local brain is the ephemeral Ollama container)"
     else
-        warn "Ollama server not reachable"
+        _vp_cache="${RUBY_OLLAMA_CACHE:-$HOME/.cache/ruby-ollama}"
+        if [[ -d "$_vp_cache/models/manifests" ]] && find "$_vp_cache/models/manifests" -type f -print -quit 2>/dev/null | grep -q .; then
+            ok "ephemeral Ollama cache has models"
+        else
+            warn "ephemeral Ollama cache empty (start-ruby.sh builds ruby-inkling on first run)"
+        fi
+        if docker image inspect ollama/ollama:latest >/dev/null 2>&1; then
+            ok "ollama/ollama image present"
+        else
+            warn "ollama/ollama image not pulled"
+        fi
+    fi
+    if [[ -f "${XDG_DATA_HOME:-$HOME/.local/share}/voice-assistant/voiceprint/profile.json" ]]; then
+        ok "voiceprint enrolled"
+        "$BIN/ruby-voiceprint.py" selftest >/dev/null 2>&1 \
+            && ok "voiceprint matcher selftest" \
+            || warn "voiceprint matcher selftest failed"
+    else
+        info "voiceprint not enrolled (optional: ruby-voiceprint.py enroll)"
     fi
 
     info "Routing self-test"
@@ -533,44 +555,40 @@ else
 fi
 
 # --------------------------------------------------------- 11. LLM ----------
+# Ruby runs its brain in an ephemeral docker container (see ruby-ollama-up); a
+# host ollama is optional. Only pull models a host server can actually serve —
+# `ruby-inkling` is built inside the container from ruby-inkling.Modelfile.
 if have ollama; then
     info "Checking the local LLM"
-    OLLAMA_MODEL=$(conf_get "$CONF/cloud.conf" OLLAMA_MODEL qwen2.5:3b)
-    _model_present=0
+    OLLAMA_MODEL=$(conf_get "$CONF/voice.conf" OLLAMA_MODEL ruby-inkling)
+    ROUTER_MODEL=$(conf_get "$CONF/voice.conf" ROUTER_MODEL qwen2.5:1.5b)
+    _host_models="$(ollama list 2>/dev/null | awk 'NR>1 {print $1}')" || _host_models=""
     if ! ollama list >/dev/null 2>&1; then
-        warn "Ollama server not running; trying to start it."
-        if systemctl is-enabled --quiet ollama >/dev/null 2>&1 || pacman -Q ollama >/dev/null 2>&1; then
-            if as_root systemctl enable --now ollama >/dev/null 2>&1; then
-                ok "ollama service started"
+        warn "host ollama not running — the ephemeral docker backend does not need it"
+    fi
+    for _m in "$OLLAMA_MODEL" "$ROUTER_MODEL"; do
+        [[ -n "$_m" ]] || continue
+        if [[ "$_m" == "ruby-inkling" ]]; then
+            info "ruby-inkling is built by start-ruby.sh in the ephemeral container; no host pull"
+            continue
+        fi
+        if grep -qx "$_m" <<<"$_host_models"; then
+            ok "Ollama model $_m ready"
+        elif (( ! PULL_MODEL )); then
+            warn "--no-model: skipping pull of $_m"
+        elif (( ASSUME_YES )) || [[ ! -t 0 ]]; then
+            if ollama pull "$_m" >/dev/null 2>&1; then
+                ok "Ollama model $_m ready"
             else
-                warn "could not start ollama; start it once manually: systemctl enable --now ollama"
+                warn "pull of $_m failed; ruby-ollama-up retries on demand"
             fi
-        fi
-        sleep 3
-    elif ollama list | awk 'NR>1 {print $1}' | grep -qx "$OLLAMA_MODEL"; then
-        ok "Ollama model $OLLAMA_MODEL ready"
-    elif (( ! PULL_MODEL )); then
-        warn "--no-model: skipping pull of $OLLAMA_MODEL"
-    elif [[ -t 0 ]]; then
-        _ans=""
-        read -r -p "Pull local LLM model $OLLAMA_MODEL (~2GB, one time)? [Y/n] " _ans || _ans=""
-        case "${_ans,,}" in
-            n|no) ;;
-            *) ASSUME_YES=1 ;;
-        esac
-    fi
-    if (( ASSUME_YES )) || { (( PULL_MODEL )) && [[ ! -t 0 ]]; }; then
-        if ollama list >/dev/null 2>&1 && ollama list | awk 'NR>1 {print $1}' | grep -qx "$OLLAMA_MODEL"; then
-            ok "Ollama model $OLLAMA_MODEL ready"
-        elif ollama pull "$OLLAMA_MODEL"; then
-            ok "Ollama model $OLLAMA_MODEL ready"
         else
-            warn "pull failed; deterministic skills still work without it"
+            info "optional model $_m skipped (ruby-ollama-up fetches it on demand)"
         fi
-    fi
+    done
 
 else
-    warn "ollama missing: tool-calling agent disabled (deterministic skills still work)"
+    warn "host ollama missing: Ruby's ephemeral docker backend still works via ruby-ollama-up"
 fi
 
 # --------------------------------------------------------- 12. verify -------

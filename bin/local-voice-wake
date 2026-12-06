@@ -30,7 +30,8 @@ WAKE_COMMAND_MODEL=""         # fast command STT by default; set to a big model 
 WAKE_SOUND="1"
 BARGE_IN="0"
 WHISPER_MODEL=""
-WHISPER_LANG="en"
+WHISPER_LANG="auto"   # command-pass language; auto = whisper detects (multilingual)
+WAKE_LANG="en"          # wake-phrase pass is always English
 WHISPER_THREADS="4"
 # Command-pass prompt: biases the model toward command verbs. NEVER used for the
 # wake pass — whisper echoes prompts on non-speech audio, which is how noise used
@@ -44,6 +45,14 @@ WAKE_MIN_CONF="0.45"          # mean whisper token probability over the chunk
 WAKE_COOLDOWN="1.5"           # seconds between accepted detections
 WAKE_SKIP_DURING_TTS="1"      # never listen while Ruby is speaking (self-trigger)
 WAKE_TTS_GUARD_SECONDS="1.2"  # ignore the tail of her own playback
+# Optional voiceprint gate: only act when the chunk sounds like the enrolled
+# speaker. Enroll with `ruby-voiceprint.py enroll`; off by default so nobody is
+# ever locked out of their own assistant by a stale or missing profile.
+VOICEPRINT="0"
+VOICEPRINT_THRESHOLD=""
+VP_SCORE=""
+VOICEPRINT_BIN="$HOME/.local/bin/ruby-voiceprint.py"
+VOICEPRINT_PROFILE="${XDG_DATA_HOME:-$HOME/.local/share}/voice-assistant/voiceprint/profile.json"
 if [[ -f "$HOME/.config/voice-assistant/persona.conf" ]]; then
     cfg_name=$(grep -E '^[[:space:]]*ASSISTANT_NAME[[:space:]]*=' "$HOME/.config/voice-assistant/persona.conf" 2>/dev/null | tail -1 | cut -d= -f2- | sed 's/#.*//;s/^[[:space:]]*//;s/[[:space:]]*$//') || true
     [[ -n "${cfg_name:-}" ]] && ASSISTANT_NAME="$cfg_name"
@@ -73,6 +82,8 @@ if [[ -f "$HOME/.config/voice-assistant/wake.conf" ]]; then
     cfg_cooldown=$(grep -E '^[[:space:]]*WAKE_COOLDOWN[[:space:]]*=' "$HOME/.config/voice-assistant/wake.conf" 2>/dev/null | tail -1 | cut -d= -f2- | sed 's/#.*//;s/^[[:space:]]*//;s/[[:space:]]*$//') || true
     cfg_skiptts=$(grep -E '^[[:space:]]*WAKE_SKIP_DURING_TTS[[:space:]]*=' "$HOME/.config/voice-assistant/wake.conf" 2>/dev/null | tail -1 | cut -d= -f2- | sed 's/#.*//;s/^[[:space:]]*//;s/[[:space:]]*$//') || true
     cfg_ttsguard=$(grep -E '^[[:space:]]*WAKE_TTS_GUARD_SECONDS[[:space:]]*=' "$HOME/.config/voice-assistant/wake.conf" 2>/dev/null | tail -1 | cut -d= -f2- | sed 's/#.*//;s/^[[:space:]]*//;s/[[:space:]]*$//') || true
+    cfg_voiceprint=$(grep -E '^[[:space:]]*VOICEPRINT[[:space:]]*=' "$HOME/.config/voice-assistant/wake.conf" 2>/dev/null | tail -1 | cut -d= -f2- | sed 's/#.*//;s/^[[:space:]]*//;s/[[:space:]]*$//') || true
+    cfg_vpthr=$(grep -E '^[[:space:]]*VOICEPRINT_THRESHOLD[[:space:]]*=' "$HOME/.config/voice-assistant/wake.conf" 2>/dev/null | tail -1 | cut -d= -f2- | sed 's/#.*//;s/^[[:space:]]*//;s/[[:space:]]*$//') || true
     [[ -n "${cfg_phrases:-}" ]] && WAKE_PHRASES="$cfg_phrases"
     [[ -n "${cfg_cmd:-}" ]] && WAKE_COMMAND_SECONDS="$cfg_cmd"
     [[ -n "${cfg_chunk:-}" ]] && WAKE_CHUNK_SECONDS="$cfg_chunk"
@@ -86,6 +97,8 @@ if [[ -f "$HOME/.config/voice-assistant/wake.conf" ]]; then
     [[ -n "${cfg_cooldown:-}" ]] && WAKE_COOLDOWN="$cfg_cooldown"
     [[ -n "${cfg_skiptts:-}" ]] && WAKE_SKIP_DURING_TTS="$cfg_skiptts"
     [[ -n "${cfg_ttsguard:-}" ]] && WAKE_TTS_GUARD_SECONDS="$cfg_ttsguard"
+    [[ -n "${cfg_voiceprint:-}" ]] && VOICEPRINT="$cfg_voiceprint"
+    [[ -n "${cfg_vpthr:-}" ]] && VOICEPRINT_THRESHOLD="$cfg_vpthr"
 fi
 
 pick_fast_model() {
@@ -118,7 +131,7 @@ MODEL="$WAKE_WHISPER_MODEL"
 # WAKE_COMMAND_MODEL in wake.conf if you ever need better accuracy.
 CMD_MODEL="$WAKE_COMMAND_MODEL"
 [[ -z "$CMD_MODEL" || ! -f "$CMD_MODEL" ]] && CMD_MODEL="$WHISPER_MODEL"
-[[ -z "$CMD_MODEL" || ! -f "$CMD_MODEL" ]] && CMD_MODEL="$(pick_fast_model)"
+[[ -z "$CMD_MODEL" || ! -f "$CMD_MODEL" ]] && CMD_MODEL="$(pick_best_model)"
 
 name_lc=$(printf '%s' "$ASSISTANT_NAME" | tr '[:upper:]' '[:lower:]')
 if [[ -z "${WAKE_PHRASES}" ]]; then
@@ -213,6 +226,25 @@ now_ms() { date +%s%3N 2>/dev/null || echo $(( $(date +%s) * 1000 )); }
 
 log_line() {
     printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$LOG" 2>/dev/null || true
+}
+
+# Optional speaker gate (VOICEPRINT=1 + an enrolled profile). Fail-open by
+# design: no profile, no script, or unreadable audio all behave exactly as
+# before — a broken gate must never lock the owner out of their own assistant.
+# Returns 0 to proceed, 1 when the voice does not match. Score lands in VP_SCORE.
+voiceprint_ok() {
+    local wav="$1" out rc=0
+    VP_SCORE=""
+    [[ "$VOICEPRINT" == "1" ]] || return 0
+    [[ -f "$VOICEPRINT_PROFILE" ]] || return 0
+    [[ -x "$VOICEPRINT_BIN" ]] || return 0
+    out=$("$VOICEPRINT_BIN" score "$wav" 2>/dev/null) || rc=$?
+    VP_SCORE="${out%%$'\n'*}"
+    case "$rc" in
+        0) return 0 ;;   # match
+        1) return 1 ;;   # someone else
+        *) return 0 ;;   # no profile / unreadable: never block
+    esac
 }
 
 # 16-bit RMS of a wav. Prints 0 when unreadable, so a bad file can never pass.
@@ -335,7 +367,8 @@ transcribe() {
     local sz
     sz=$(stat -c%s "$wav" 2>/dev/null || echo 0)
     [[ "$sz" -lt 1200 ]] && { echo ""; return 0; }
-    local wargs=(-m "$model" -f "$wav" -t "$threads" -l "$WHISPER_LANG" --no-timestamps -nt -sns)
+    local lang="${6:-$WHISPER_LANG}"
+    local wargs=(-m "$model" -f "$wav" -t "$threads" -l "$lang" --no-timestamps -nt -sns)
     [[ -n "${prompt:-}" ]] && wargs+=(--prompt "$prompt")
     [[ "$want_conf" == "1" ]] && wargs+=(-ojf)
     local text
@@ -412,14 +445,19 @@ wake_detected() {
             [[ "$stripped" == "$p" || "$stripped" == "$p "* ]] && return 0
         done
     fi
-    # Misheard name variants, still anchored to the start.
-    if printf '%s' "$normp" | grep -Eq "^(hey|hi|hello|ok|okay)[[:space:]]+(${_name_re})([[:space:]]|$)"; then
-        return 0
-    fi
-    # Bare name alone ("Ruby?") — not "ruby red" or "ruby tuesday".
-    if printf '%s' "$normp" | grep -Eq "^(${_name_re})$"; then
-        return 0
-    fi
+    # Misheard name variants, still anchored to the start. Check the filler-
+    # stripped text too: "um hey ruby" replaces the wake phrase for the whole
+    # first chunk, so a rejection there would swallow the command after it.
+    for _cand in "$normp" "$stripped"; do
+        [[ -n "$_cand" ]] || continue
+        if printf '%s' "$_cand" | grep -Eq "^(hey|hi|hello|ok|okay)[[:space:]]+(${_name_re})([[:space:]]|$)"; then
+            return 0
+        fi
+        # Bare name alone ("Ruby?") — not "ruby red" or "ruby tuesday".
+        if printf '%s' "$_cand" | grep -Eq "^(${_name_re})$"; then
+            return 0
+        fi
+    done
     return 1
 }
 
@@ -443,7 +481,7 @@ run_loop() {
     tts_guard_ms=$(awk "BEGIN{printf \"%d\", ${WAKE_TTS_GUARD_SECONDS:-1.2}*1000}")
     hop_secs=$(awk "BEGIN{h=${WAKE_CHUNK_SECONDS:-1.5}-${WAKE_OVERLAP_SECONDS:-0.8}; if(h<0.2) h=0.2; printf \"%.2f\", h}")
     rm -f "$overlap" "$CHUNK" "$newchunk" "$CHUNK.json"
-    log_line "wake listener started (name=$ASSISTANT_NAME window=${WAKE_CHUNK_SECONDS}s hop=${hop_secs}s min_rms=$WAKE_MIN_RMS min_conf=$WAKE_MIN_CONF cooldown=${WAKE_COOLDOWN}s cmd_model=$(basename "$CMD_MODEL"))"
+    log_line "wake listener started (name=$ASSISTANT_NAME window=${WAKE_CHUNK_SECONDS}s hop=${hop_secs}s min_rms=$WAKE_MIN_RMS min_conf=$WAKE_MIN_CONF cooldown=${WAKE_COOLDOWN}s voiceprint=$VOICEPRINT cmd_model=$(basename "$CMD_MODEL"))"
     while [[ ! -f "$STOPFILE" ]]; do
         # Don't fight push-to-talk recording.
         if [[ -f "$PTT_PID" ]]; then
@@ -486,7 +524,7 @@ run_loop() {
             rm -f "$CHUNK" "$CHUNK.json"
             continue
         fi
-        text=$(transcribe "$CHUNK" "$MODEL" "$WHISPER_THREADS" "$WAKE_PROMPT" 1)
+        text=$(transcribe "$CHUNK" "$MODEL" "$WHISPER_THREADS" "$WAKE_PROMPT" 1 "$WAKE_LANG")
         conf=$(wake_confidence "$CHUNK.json")
         rm -f "$CHUNK.json"
         if [[ -z "$text" ]]; then
@@ -505,11 +543,14 @@ run_loop() {
         elif [[ $(( $(now_ms) - last_wake_ms )) -lt "$cooldown_ms" ]]; then
             decision="reject"
             skip_reason="cooldown"
+        elif ! voiceprint_ok "$CHUNK"; then
+            decision="reject"
+            skip_reason="not-you (${VP_SCORE:-?})"
         fi
         # Log accepted hits and near misses (a name in the text that lost on a
         # gate), so a future false positive is traceable instead of "random".
         if [[ "$decision" == "accept" ]] || mentions_name "$text"; then
-            log_line "chunk rms=$rms conf=$conf text=\"$text\" -> ${decision}${skip_reason:+ ($skip_reason)}"
+            log_line "chunk rms=$rms conf=$conf${VP_SCORE:+ vp=$VP_SCORE} text=\"$text\" -> ${decision}${skip_reason:+ ($skip_reason)}"
         fi
         if [[ "$decision" == "reject" ]]; then
             rm -f "$CHUNK"
@@ -585,8 +626,17 @@ run_loop() {
     log_line "wake listener stopped"
 }
 
+privacy_ok() {
+    if command -v ruby-privacy >/dev/null 2>&1; then
+        ruby-privacy check "$1" >/dev/null 2>&1
+    else
+        python3 "$(dirname "$(readlink -f "$0")")/ruby_privacy.py" check "$1" >/dev/null 2>&1
+    fi
+}
+
 case "${1:-}" in
     start)
+        if ! privacy_ok microphone; then echo "microphone is restricted by privacy policy"; exit 1; fi
         if is_running; then echo "wake listener already running"; exit 0; fi
         nohup "$0" run </dev/null >>"$LOG" 2>&1 &
         disown 2>/dev/null || true
@@ -623,7 +673,7 @@ case "${1:-}" in
         tf="$RUN/wake_test.wav"
         cp "$wav" "$tf"
         rms=$(chunk_rms "$tf")
-        text=$(transcribe "$tf" "$MODEL" "$WHISPER_THREADS" "$WAKE_PROMPT" 1)
+        text=$(transcribe "$tf" "$MODEL" "$WHISPER_THREADS" "$WAKE_PROMPT" 1 "$WAKE_LANG")
         conf=$(wake_confidence "$tf.json")
         norm=$(normalize "$text")
         verdict="ignored"
@@ -642,6 +692,9 @@ case "${1:-}" in
             if [[ -n "${cmd// }" ]] && is_prompt_fragment "$cmd"; then
                 reason="prompt fragment"
                 cmd=""
+            elif ! voiceprint_ok "$tf"; then
+                reason="not your voice (score ${VP_SCORE:-?})"
+                cmd=""
             else
                 verdict="WOULD WAKE"
             fi
@@ -657,6 +710,7 @@ case "${1:-}" in
         rm -f "$tf" "$tf.json"
         ;;
     run)
+        if ! privacy_ok microphone; then echo "microphone is restricted by privacy policy"; exit 1; fi
         run_loop
         ;;
     *)

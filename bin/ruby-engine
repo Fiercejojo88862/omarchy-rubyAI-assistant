@@ -34,6 +34,18 @@ OPENCODE_AGENT_HINTS = {
     "ruby-shell": "Trusted: full shell and coding CLIs. Not sandboxed — can change anything you can.",
     "ruby-dev": "Edits files in OPENCODE_CWD and runs project tests. No push or sudo.",
 }
+
+# Voice presets are owned by bin/local-voice-tts (`--list`) so the app and the
+# shell can never disagree about them. This is only the fallback if the script
+# is missing.
+VOICE_PRESET_FALLBACK = [
+    ("teen", "en-US-EmmaMultilingualNeural", "+30Hz", "+4%", "About sixteen"),
+    ("cute", "en-US-AnaNeural", "+0Hz", "+0%", "Cartoon-young child voice"),
+    ("cute-gb", "en-GB-MaisieNeural", "+0Hz", "+0%", "British child voice"),
+    ("bright", "en-US-EmmaMultilingualNeural", "+10Hz", "+0%", "Young adult, cheerful"),
+    ("warm", "en-US-AvaMultilingualNeural", "+0Hz", "+0%", "Expressive adult"),
+    ("piper", "", "", "", "Offline Cori voice"),
+]
 CONF_DIR = Path.home() / ".config/voice-assistant"
 STATE_DIR = Path.home() / ".local/state/voice-assistant"
 BIN_DIR = Path.home() / ".local/bin"
@@ -135,6 +147,36 @@ def run_capture(argv):
         return (r.stdout or "").strip()
     except Exception:
         return ""
+
+
+def tts_binary() -> Path:
+    """The installed local-voice-tts, or the copy beside this script."""
+    cand = BIN_DIR / "local-voice-tts"
+    if cand.is_file():
+        return cand
+    return Path(__file__).resolve().parent / "local-voice-tts"
+
+
+def read_voice_presets():
+    """Parse `local-voice-tts --list` so presets have one source of truth."""
+    exe = tts_binary()
+    out = ""
+    if exe.is_file():
+        out = run_capture([str(exe), "--list"])
+    presets = []
+    for line in out.splitlines():
+        cols = line.split()
+        if len(cols) < 4 or cols[0] == "PRESET":
+            continue
+        presets.append(tuple(cols[:4]))
+    return presets or VOICE_PRESET_FALLBACK
+
+
+def speak_with_preset(preset: str, text: str) -> bool:
+    exe = tts_binary()
+    if not exe.is_file():
+        return False
+    return run_cmd([str(exe), "--preset", preset, text]) is not None
 
 
 def ruby_image_path():
@@ -335,6 +377,18 @@ class RubyEngineWindow(Adw.ApplicationWindow):
         online = Adw.PreferencesGroup(
             title="Online voice",
             description="Neural voice (needs edge-tts + internet). Piper above remains the offline fallback.")
+        self.voice_presets = read_voice_presets()
+        self.voice_profile_row = Adw.ComboRow(
+            title="Voice preset",
+            subtitle="Cute English voices. Japanese-only models are excluded on purpose.")
+        self.preset_store = Gtk.StringList()
+        for name, _voice, _pitch, _rate in self.voice_presets:
+            self.preset_store.append(name)
+        self.voice_profile_row.set_model(self.preset_store)
+        self.voice_profile_row.set_selected(0)
+        self.voice_profile_row.connect("notify::selected", self.on_preset_changed)
+        online.add(self.voice_profile_row)
+
         self.engine_row = Adw.ComboRow(title="Voice engine", subtitle="edge = online neural, piper = offline")
         self.engine_store = Gtk.StringList()
         self.engine_store.append("edge")
@@ -344,20 +398,28 @@ class RubyEngineWindow(Adw.ApplicationWindow):
         online.add(self.engine_row)
 
         self.edge_voice_row = Adw.EntryRow(title="Voice")
-        self.edge_voice_row.set_text("ja-JP-NanamiNeural")
+        self.edge_voice_row.set_text("en-US-EmmaMultilingualNeural")
         online.add(self.edge_voice_row)
 
         self.edge_pitch_row = Adw.EntryRow(title="Pitch")
-        self.edge_pitch_row.set_text("+35Hz")
+        self.edge_pitch_row.set_text("+30Hz")
         online.add(self.edge_pitch_row)
 
         self.edge_rate_row = Adw.EntryRow(title="Speed")
-        self.edge_rate_row.set_text("-15%")
+        self.edge_rate_row.set_text("+4%")
         online.add(self.edge_rate_row)
 
         self.edge_volume_row = Adw.EntryRow(title="Volume")
         self.edge_volume_row.set_text("+0%")
         online.add(self.edge_volume_row)
+
+        preview_row = Adw.ActionRow(title="Preview preset",
+                                    subtitle="Speak the test phrase with the selected preset")
+        preview_btn = Gtk.Button(label="Preview", valign=Gtk.Align.CENTER)
+        preview_btn.connect("clicked", self.on_preview_preset)
+        preview_row.add_suffix(preview_btn)
+        preview_row.set_activatable_widget(preview_btn)
+        online.add(preview_row)
 
         content.append(online)
 
@@ -602,6 +664,8 @@ class RubyEngineWindow(Adw.ApplicationWindow):
 
     # ---------- load/save ----------
     def load_all(self):
+        # Suppress preset -> entry-row syncing while config values are loaded.
+        self._loading_voice = True
         # voices
         self._voice_paths = list_piper_voices()
         while self.voice_model_store.get_n_items() > 0:
@@ -642,9 +706,15 @@ class RubyEngineWindow(Adw.ApplicationWindow):
             self.speak_delay_row.set_value(0.15)
         engine = (v.get("VOICE_ENGINE", v.get("ENGINE", "edge")) or "edge").strip().lower()
         self.engine_row.set_selected(1 if engine == "piper" else 0)
-        self.edge_voice_row.set_text(v.get("VOICE_EDGE_VOICE", v.get("EDGE_VOICE", "ja-JP-NanamiNeural")) or "ja-JP-NanamiNeural")
-        self.edge_pitch_row.set_text(v.get("VOICE_EDGE_PITCH", v.get("EDGE_PITCH", "+35Hz")) or "+35Hz")
-        self.edge_rate_row.set_text(v.get("VOICE_EDGE_RATE", v.get("EDGE_RATE", "-15%")) or "-15%")
+        profile = (v.get("VOICE_PROFILE", v.get("VOICE_PRESET", "")) or "").strip().lower()
+        preset_names = [p[0] for p in self.voice_presets]
+        if profile in preset_names:
+            self.voice_profile_row.set_selected(preset_names.index(profile))
+        elif not profile and not (v.get("VOICE_EDGE_VOICE") or v.get("EDGE_VOICE")):
+            self.voice_profile_row.set_selected(0)
+        self.edge_voice_row.set_text(v.get("VOICE_EDGE_VOICE", v.get("EDGE_VOICE", "en-US-EmmaMultilingualNeural")) or "en-US-EmmaMultilingualNeural")
+        self.edge_pitch_row.set_text(v.get("VOICE_EDGE_PITCH", v.get("EDGE_PITCH", "+30Hz")) or "+30Hz")
+        self.edge_rate_row.set_text(v.get("VOICE_EDGE_RATE", v.get("EDGE_RATE", "+4%")) or "+4%")
         self.edge_volume_row.set_text(v.get("VOICE_EDGE_VOLUME", v.get("EDGE_VOLUME", "+0%")) or "+0%")
         self.show_heard_row.set_active(v.get("SHOW_HEARD", "1").lower() not in ("0", "false", "no", "off"))
         self.sample_text_row.set_text(v.get("SAMPLE_TEXT", "") or "I'm Ruby, your voice assistant on Omarchy. How can I help?")
@@ -710,6 +780,7 @@ class RubyEngineWindow(Adw.ApplicationWindow):
 
         self.refresh_usage()
         self.refresh_wake_status()
+        self._loading_voice = False
 
     def refresh_usage(self):
         usage_path = STATE_DIR / "cloud_usage.json"
@@ -772,6 +843,40 @@ class RubyEngineWindow(Adw.ApplicationWindow):
         except OSError:
             pass
 
+    def _preset_name(self) -> str:
+        idx = self.voice_profile_row.get_selected()
+        if 0 <= idx < len(self.voice_presets):
+            return self.voice_presets[idx][0]
+        return "teen"
+
+    def on_preset_changed(self, *_):
+        if getattr(self, "_loading_voice", False):
+            return
+        idx = self.voice_profile_row.get_selected()
+        if not (0 <= idx < len(self.voice_presets)):
+            return
+        name, voice, pitch, rate = self.voice_presets[idx][:4]
+        if name == "piper":
+            self.engine_row.set_selected(1)
+            return
+        self.engine_row.set_selected(0)
+        if voice:
+            self.edge_voice_row.set_text(voice)
+        if pitch:
+            self.edge_pitch_row.set_text(pitch)
+        if rate:
+            self.edge_rate_row.set_text(rate)
+
+    def on_preview_preset(self, *_):
+        name = self._preset_name()
+        sample = self.sample_text_row.get_text().strip()
+        if not sample:
+            sample = "I'm Ruby, your voice assistant on Omarchy. How can I help?"
+        if speak_with_preset(name, sample):
+            self.toast(f"Previewing {name}…")
+        else:
+            self.toast("local-voice-tts not found")
+
     def on_save_voice(self, *_):
         model = ""
         if self._voice_paths:
@@ -787,10 +892,11 @@ class RubyEngineWindow(Adw.ApplicationWindow):
             "SPEAK_DELAY": f"{self.speak_delay_row.get_value():.2f}".rstrip('0').rstrip('.'),
             "SHOW_HEARD": "1" if self.show_heard_row.get_active() else "0",
             "SAMPLE_TEXT": self.sample_text_row.get_text().strip(),
+            "VOICE_PROFILE": self._preset_name(),
             "VOICE_ENGINE": "piper" if self.engine_row.get_selected() == 1 else "edge",
-            "VOICE_EDGE_VOICE": self.edge_voice_row.get_text().strip() or "ja-JP-NanamiNeural",
-            "VOICE_EDGE_PITCH": self.edge_pitch_row.get_text().strip() or "+35Hz",
-            "VOICE_EDGE_RATE": self.edge_rate_row.get_text().strip() or "-15%",
+            "VOICE_EDGE_VOICE": self.edge_voice_row.get_text().strip() or "en-US-EmmaMultilingualNeural",
+            "VOICE_EDGE_PITCH": self.edge_pitch_row.get_text().strip() or "+30Hz",
+            "VOICE_EDGE_RATE": self.edge_rate_row.get_text().strip() or "+4%",
             "VOICE_EDGE_VOLUME": self.edge_volume_row.get_text().strip() or "+0%",
         }
         write_conf("voice.conf", updates)
@@ -834,7 +940,7 @@ class RubyEngineWindow(Adw.ApplicationWindow):
         # Best-effort PipeWire echo cancellation setup for barge-in.
         script = BIN_DIR / "ruby-aec-setup"
         if not script.exists():
-            script = Path.home() / "omarchy-siri" / "bin" / "ruby-aec-setup"
+            script = Path(__file__).resolve().parent / "ruby-aec-setup"
         try:
             subprocess.Popen([str(script), "apply"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self.toast("AEC setup requested (see script output/config if needed)")

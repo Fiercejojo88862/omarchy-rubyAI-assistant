@@ -1,26 +1,70 @@
 #!/usr/bin/env bash
 # local-voice-tts — Ruby's voice.
-# Default engine: edge-tts (Microsoft neural, online) with a Japanese female
-# voice reading English, pitched/rated up for a cute, young delivery.
+# Default engine: edge-tts (Microsoft neural, online) using a preset from
+# VOICE_PROFILE (see presets below). All presets are English voices: a
+# Japanese-only voice (ja-JP-*) cannot pronounce English and reads it as
+# Japanese phonemes, which is why it always sounded like gibberish.
 # Fallback engine: Piper Cori (offline, sub-second) if edge is unreachable.
+#
+# Usage:
+#   local-voice-tts "text"                  speak with the configured preset
+#   local-voice-tts --preset cute-gb "text" speak with a one-off preset
+#   local-voice-tts --list                  show presets
 set -euo pipefail
-TEXT="${*:-}"
-[[ -z "$TEXT" ]] && exit 0
-TEXT="$(echo "$TEXT" | cut -c1-280)"
 
 VOICE_CONF="$HOME/.config/voice-assistant/voice.conf"
 VOICE_MODEL="$HOME/.local/share/piper/en_GB-cori-high.onnx"
-# Delivery: young, lively, natural. Tune these three to taste.
-# voice.conf provides defaults; VOICE_* env vars override.
-VOICE_ENGINE="edge"                 # edge | piper
-EDGE_VOICE="ja-JP-NanamiNeural"     # Japanese female reading English
-EDGE_PITCH="+35Hz"                  # higher = cuter/younger
-EDGE_RATE="+10%"                    # faster = livelier
+
+# --- Voice presets ---------------------------------------------------------
+# name|edge voice|pitch|rate|one-line character
+PRESETS_FILE='teen|en-US-EmmaMultilingualNeural|+30Hz|+4%|About sixteen: bright, bubbly, youthful
+cute|en-US-AnaNeural|+0Hz|+0%|Cartoon-young child voice (too young for everyday use)
+cute-gb|en-GB-MaisieNeural|+0Hz|+0%|British child voice, matches the Cori accent
+bright|en-US-EmmaMultilingualNeural|+10Hz|+0%|Young adult, cheerful and clear
+warm|en-US-AvaMultilingualNeural|+0Hz|+0%|Expressive adult, caring delivery'
+
+preset_field() {  # preset_field <name> <1..4>
+    local line
+    line=$(printf '%s\n' "$PRESETS_FILE" | awk -F'|' -v n="$1" '$1==n {print; exit}')
+    [[ -n "$line" ]] || return 1
+    printf '%s\n' "$line" | cut -d'|' -f"$2"
+}
+
+print_presets() {
+    printf '%-9s %-34s %-6s %-5s %s\n' PRESET VOICE PITCH RATE CHARACTER
+    printf '%s\n' "$PRESETS_FILE" | awk -F'|' '{printf "%-9s %-34s %-6s %-5s %s\n", $1, $2, $3, $4, $5}'
+}
+
+PRESET_OVERRIDE=""
+PRINT_CONFIG=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --preset)  PRESET_OVERRIDE="${2:-}"; shift 2 ;;
+        --preset=*) PRESET_OVERRIDE="${1#*=}"; shift ;;
+        --list)    print_presets; exit 0 ;;
+        --print-config) PRINT_CONFIG=1; shift ;;
+        --)        shift; break ;;
+        -*)        echo "local-voice-tts: unknown option $1" >&2; exit 2 ;;
+        *)         break ;;
+    esac
+done
+TEXT="${*:-}"
+[[ "$PRINT_CONFIG" == 1 ]] || [[ -n "$TEXT" ]] || exit 0
+TEXT="$(echo "$TEXT" | cut -c1-280)"
+
+VOICE_ENGINE="edge"          # edge | piper
+VOICE_PROFILE="teen"         # preset name (see --list)
+EDGE_VOICE=""
+EDGE_PITCH=""
+EDGE_RATE=""
 EDGE_VOLUME="+0%"
+EDGE_PRESENCE="2"    # dB high-shelf at 3 kHz: a little sparkle = younger/cuter
 RATE="1.02"    # piper length-scale: lower = faster (1.0 is model default)
 ENERGY="0.82"  # piper noise-scale: higher = more expressive (default 0.667)
 LIFT="1.0"     # rubberband pitch lift: 1.0 = no artificial pitch shift
 SPEAK_DELAY="0.15"
+# Provenance of values read from voice.conf (decides preset precedence below).
+has_profile=0 has_edge_voice=0 has_edge_pitch=0 has_edge_rate=0
 if [[ -f "$VOICE_CONF" ]]; then
     while IFS='=' read -r k v; do
         k="${k%%#*}"; k="${k//[[:space:]]/}"
@@ -28,10 +72,12 @@ if [[ -f "$VOICE_CONF" ]]; then
         v="${v%%#*}"; v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"
         case "$k" in
             VOICE_ENGINE|ENGINE) VOICE_ENGINE="$v" ;;
-            VOICE_EDGE_VOICE|EDGE_VOICE) EDGE_VOICE="$v" ;;
-            VOICE_EDGE_PITCH|EDGE_PITCH|EDGE_LIFT) EDGE_PITCH="$v" ;;
-            VOICE_EDGE_RATE|EDGE_RATE) EDGE_RATE="$v" ;;
+            VOICE_PROFILE|VOICE_PRESET) VOICE_PROFILE="$v"; has_profile=1 ;;
+            VOICE_EDGE_VOICE|EDGE_VOICE) EDGE_VOICE="$v"; has_edge_voice=1 ;;
+            VOICE_EDGE_PITCH|EDGE_PITCH|EDGE_LIFT) EDGE_PITCH="$v"; has_edge_pitch=1 ;;
+            VOICE_EDGE_RATE|EDGE_RATE) EDGE_RATE="$v"; has_edge_rate=1 ;;
             VOICE_EDGE_VOLUME|EDGE_VOLUME) EDGE_VOLUME="$v" ;;
+            VOICE_EDGE_PRESENCE|EDGE_PRESENCE) EDGE_PRESENCE="$v" ;;
             VOICE_MODEL|MODEL) VOICE_MODEL="${v/#\~/$HOME}" ;;
             RATE|VOICE_RATE) RATE="$v" ;;
             ENERGY|VOICE_ENERGY|NOISE) ENERGY="$v" ;;
@@ -45,6 +91,50 @@ EDGE_VOICE="${VOICE_EDGE_VOICE:-$EDGE_VOICE}"
 EDGE_PITCH="${VOICE_EDGE_PITCH:-$EDGE_PITCH}"
 EDGE_RATE="${VOICE_EDGE_RATE:-$EDGE_RATE}"
 EDGE_VOLUME="${VOICE_EDGE_VOLUME:-$EDGE_VOLUME}"
+EDGE_PRESENCE="${VOICE_EDGE_PRESENCE:-$EDGE_PRESENCE}"
+
+# Preset precedence, highest first:
+#   1. --preset on the command line
+#   2. per-setting env vars (VOICE_EDGE_VOICE / VOICE_EDGE_PITCH / VOICE_EDGE_RATE)
+#   3. VOICE_PROFILE in voice.conf (a named preset is an explicit choice)
+#   4. legacy VOICE_EDGE_* values in voice.conf
+#   5. built-in default preset
+# Step 3 beating step 4 is what stops a stale ja-JP-* line from defeating the
+# preset the user just picked.
+if [[ -n "$PRESET_OVERRIDE" ]]; then
+    apply_preset=1
+elif [[ -n "${VOICE_EDGE_VOICE:-}" || -n "${VOICE_EDGE_PITCH:-}" || -n "${VOICE_EDGE_RATE:-}" ]]; then
+    apply_preset=0
+elif [[ "$has_profile" == 1 ]]; then
+    apply_preset=1
+elif [[ "$has_edge_voice" == 1 || "$has_edge_pitch" == 1 || "$has_edge_rate" == 1 ]]; then
+    apply_preset=0
+else
+    apply_preset=1
+fi
+PRESET_NAME="${PRESET_OVERRIDE:-${VOICE_PROFILE:-teen}}"
+PRESET_NAME="$(printf '%s' "$PRESET_NAME" | tr '[:upper:]' '[:lower:]')"
+if [[ "$PRESET_NAME" == "piper" ]]; then
+    VOICE_ENGINE="piper"
+elif [[ "$apply_preset" == 1 ]]; then
+    _p_voice=$(preset_field "$PRESET_NAME" 2 || true)
+    if [[ -n "$_p_voice" ]]; then
+        EDGE_VOICE="$_p_voice"
+        EDGE_PITCH="$(preset_field "$PRESET_NAME" 3)"
+        EDGE_RATE="$(preset_field "$PRESET_NAME" 4)"
+    else
+        echo "local-voice-tts: unknown voice preset '$PRESET_NAME' (try --list)" >&2
+        EDGE_VOICE="en-US-EmmaMultilingualNeural"
+        EDGE_PITCH="+30Hz"
+        EDGE_RATE="+4%"
+    fi
+fi
+if [[ "$PRINT_CONFIG" == 1 ]]; then
+    printf 'profile=%s\nengine=%s\nvoice=%s\npitch=%s\nrate=%s\nvolume=%s\npresence=%s\n' \
+        "$PRESET_NAME" "$VOICE_ENGINE" "$EDGE_VOICE" "$EDGE_PITCH" "$EDGE_RATE" "$EDGE_VOLUME" "$EDGE_PRESENCE"
+    printf 'piper_rate=%s\npiper_energy=%s\npiper_lift=%s\n' "$RATE" "$ENERGY" "$LIFT"
+    exit 0
+fi
 VOICE_ENGINE="${VOICE_ENGINE_OVERRIDE:-$VOICE_ENGINE}"
 RATE="${VOICE_RATE:-$RATE}"
 ENERGY="${VOICE_ENERGY:-$ENERGY}"
@@ -61,14 +151,28 @@ HIRES="$RUN/tts_hires.wav"
 EDGE_MP3="$RUN/tts_edge.mp3"
 
 # --- Engine: edge-tts (online neural) -------------------------------------
-# Japanese voice reading English gives a light Japanese accent; pitch/rate
-# make it young and bright rather than the default adult read.
+# English neural voice from the selected preset. Never point this at a
+# Japanese-only voice: it has no English phonemes and reads English text with
+# Japanese sounds, so pitch/rate cannot rescue it.
 synthesize_edge() {
     local out="$1" edge="" try
     edge="$(command -v edge-tts 2>/dev/null || true)"
     [[ -z "$edge" ]] && return 1
     command -v ffmpeg >/dev/null 2>&1 || return 1   # need mp3 -> wav mastering
+    local edge_helper
+    edge_helper="$(dirname "$0")/ruby-tts-edge.py"
+    [[ -x "$edge_helper" ]] || edge_helper="$HOME/.local/bin/ruby-tts-edge.py"
     for try in 1 2; do
+        # Multi-language reading: a Russian/Arabic/French/Spanish track name
+        # inside an English sentence is spoken with a matching native voice.
+        if [[ -x "$edge_helper" ]] && python3 "$edge_helper" \
+                   --voice "$EDGE_VOICE" --pitch="$EDGE_PITCH" \
+                   --rate="$EDGE_RATE" --volume="$EDGE_VOLUME" \
+                   --text "$TEXT" --out "$out" 2>/dev/null \
+           && [[ -s "$out" ]]; then
+            return 0
+        fi
+        # Single-call fallback (original behaviour).
         if "$edge" --voice "$EDGE_VOICE" --pitch="$EDGE_PITCH" \
                    --rate="$EDGE_RATE" --volume="$EDGE_VOLUME" \
                    --text "$TEXT" --write-media "$out" >/dev/null 2>&1 \
@@ -126,7 +230,7 @@ if [[ "$VOICE_ENGINE" == "edge" ]] && synthesize_edge "$EDGE_MP3"; then
     # Master to 48kHz 24-bit: resample + gentle warmth + loudness (no added
     # pitch shift; the voice already carries its own pitch setting).
     if ffmpeg -v error -y -i "$EDGE_MP3" -af \
-"aresample=48000:resampler=soxr:precision=28:cheby=1,highpass=f=70,equalizer=f=150:width_type=o:width=1:gain=1.5,loudnorm=I=-16:TP=-1.5:LRA=7" \
+"aresample=48000:resampler=soxr:precision=28:cheby=1,highpass=f=70,equalizer=f=150:width_type=o:width=1:gain=1.5,equalizer=f=3000:width_type=h:width=2000:gain=${EDGE_PRESENCE},loudnorm=I=-16:TP=-1.5:LRA=7" \
         -ar 48000 -ac 2 -c:a pcm_s24le "$HIRES" 2>/dev/null; then
         RAW_WAV="$HIRES"
         ENGINE_USED="edge"
@@ -173,8 +277,9 @@ fi
 # Optional barge-in monitor (interrupts playback if user speaks).
 if [[ -f "$PLAY_PIDFILE" ]]; then
     BARGE_MON=""
-    for c in "$HOME/.local/bin/ruby-bargein-monitor" "$HOME/omarchy-siri/bin/ruby-bargein-monitor"; do
-        [[ -x "$c" ]] && BARGE_MON="$c" && break
+    _repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd || true)"
+    for c in "$HOME/.local/bin/ruby-bargein-monitor" "${_repo:+$_repo/bin/ruby-bargein-monitor}"; do
+        [[ -n "$c" && -x "$c" ]] && BARGE_MON="$c" && break
     done
     if [[ -n "$BARGE_MON" ]]; then
         "$BARGE_MON" </dev/null >/dev/null 2>&1 &

@@ -231,6 +231,48 @@ POPUP	Ruby	YouTube is open.
 SPEAK	YouTube is open.
 HANDLER	web
 
+## open bing.com
+URL	https://bing.com
+POPUP	Ruby	Opening bing.com
+SPEAK	Opening bing.com
+HANDLER	open_site
+HANDLER	web
+
+## open github.com
+URL	https://github.com
+POPUP	Ruby	Opening github.com
+SPEAK	Opening github.com
+HANDLER	open_site
+HANDLER	web
+
+## open google
+URL	https://www.google.com
+POPUP	Ruby	Opening google.com
+SPEAK	Opening google.com
+HANDLER	open_site
+HANDLER	web
+
+## go to reddit.com
+URL	https://reddit.com
+POPUP	Ruby	Opening reddit.com
+SPEAK	Opening reddit.com
+HANDLER	open_site
+HANDLER	web
+
+## open bing dot com
+URL	https://bing.com
+POPUP	Ruby	Opening bing.com
+SPEAK	Opening bing.com
+HANDLER	open_site
+HANDLER	web
+
+## open 192.168.1.1
+URL	https://192.168.1.1
+POPUP	Ruby	Opening 192.168.1.1
+SPEAK	Opening 192.168.1.1
+HANDLER	open_site
+HANDLER	web
+
 ## copy this code: print(1)
 POPUP	Ruby	Code copied to clipboard.
 SPEAK	Code copied to clipboard.

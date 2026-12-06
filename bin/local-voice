@@ -23,7 +23,7 @@ VOICE_CONF="$HOME/.config/voice-assistant/voice.conf"
 
 # Pick STT model: voice.conf WHISPER_MODEL, else best available.
 MODEL=""
-WHISPER_LANG="en"
+WHISPER_LANG="auto"   # auto = whisper detects language (multilingual)
 WHISPER_THREADS="8"
 WHISPER_PROMPT="Ruby, Hey Ruby. open close launch search weather calendar timer reminder volume brightness screenshot scroll click type workspace window Firefox Dolphin Kitty terminal browser."
 WHISPER_EXTRA=""
@@ -135,7 +135,8 @@ stop_recording() {
         # whisper hygiene: collapse newlines, trim, drop trailing punctuation
         # and common hallucination tokens so routing sees clean commands.
         wargs=(-m "$MODEL" -f "$AUDIOFILE" -t "$WHISPER_THREADS" -l "$WHISPER_LANG" --no-timestamps -nt -sns)
-        [[ -n "${WHISPER_PROMPT:-}" ]] && wargs+=(--prompt "$WHISPER_PROMPT")
+        # English vocabulary bias would fight language auto-detection.
+        if [[ "$WHISPER_LANG" != "auto" && -n "${WHISPER_PROMPT:-}" ]]; then wargs+=(--prompt "$WHISPER_PROMPT"); fi
         if [[ -n "${WHISPER_EXTRA:-}" ]]; then
             # shellcheck disable=SC2206
             extra_arr=($WHISPER_EXTRA)
@@ -145,6 +146,19 @@ stop_recording() {
             | tr '\n' ' ' \
             | sed -E 's/\[[^]]*\]//g; s/\([^)]*\)//g; s/^[[:space:]]*//; s/[[:space:]]*$//; s/[.?!,;:]+$//' \
             | tr -s ' ')
+        # Optional speaker gate for push-to-talk. Off by default: Insert must
+        # always work (cold, quiet voice, bad enrollment). VOICEPRINT_PTT=1 in
+        # wake.conf turns it on once a profile exists.
+        _vp_ptt=$(grep -E '^[[:space:]]*VOICEPRINT_PTT[[:space:]]*=' "$HOME/.config/voice-assistant/wake.conf" 2>/dev/null | tail -1 | cut -d= -f2- | sed 's/#.*//;s/^[[:space:]]*//;s/[[:space:]]*$//') || true
+        if [[ "${_vp_ptt:-0}" == "1" ]] && [[ -x "$HOME/.local/bin/ruby-voiceprint.py" ]] \
+           && [[ -f "${XDG_DATA_HOME:-$HOME/.local/share}/voice-assistant/voiceprint/profile.json" ]]; then
+            if ! "$HOME/.local/bin/ruby-voiceprint.py" score "$AUDIOFILE" >/dev/null 2>&1; then
+                rm -f "$AUDIOFILE"
+                printf '%s' "idle" > "$RUN/ruby_state" 2>/dev/null || true
+                notify-send -t 1500 "Ruby" "Ignored: not your voice" 2>/dev/null || true
+                exit 0
+            fi
+        fi
         rm -f "$AUDIOFILE"
         TEXT=$(printf '%s' "$TEXT" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
         lc_text="$(printf '%s' "$TEXT" | tr '[:upper:]' '[:lower:]')"

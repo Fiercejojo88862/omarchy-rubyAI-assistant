@@ -55,3 +55,19 @@ WAKE_SKIP_DURING_TTS=1
 # Extra seconds ignored after her playback ends.
 WAKE_TTS_GUARD_SECONDS=1.2
 
+# --- Voiceprint gate ("is that actually me?") --------------------------------
+# 0 = off (default). 1 = only act on chunks that match the enrolled speaker,
+# so the TV, a video, or another person in the room cannot drive Ruby.
+# Enroll first:  ruby-voiceprint.py enroll
+# Check it:      ruby-voiceprint.py status   (and `test <file.wav>`)
+# The gate fails open: with no profile, no script, or unreadable audio, Ruby
+# behaves exactly as before and never locks you out.
+VOICEPRINT=0
+
+# Override the threshold stored in the profile (0.0-1.0, blank = use profile).
+# Higher = stricter. Calibrate with: ruby-voiceprint.py test <your-clip.wav>
+VOICEPRINT_THRESHOLD=
+
+# Also gate push-to-talk (Insert) on the same voiceprint. Off by default so the
+# keybinding never fails shut; set 1 once enrollment feels reliable.
+VOICEPRINT_PTT=0

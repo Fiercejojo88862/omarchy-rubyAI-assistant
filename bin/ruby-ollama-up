@@ -8,6 +8,13 @@
 #
 # Idempotent and cheap: if the backend already answers, it just records the
 # last-used time and exits. ruby-ollama-down --idle N stops it after idleness.
+#
+# Two network modes:
+#   published (default) — docker publishes 127.0.0.1:$PORT -> container:11434.
+#   host                — the container shares the host netns and Ollama binds
+#                         $PORT itself. Used automatically when published ports
+#                         never answer, which is what happens if a host firewall
+#                         (ufw/firewalld reload) drops the docker bridge.
 set -euo pipefail
 
 BASE="${RUBY_OLLAMA_BASE_URL:-http://127.0.0.1:11435}"
@@ -17,6 +24,8 @@ IMAGE="${RUBY_OLLAMA_IMAGE:-ollama/ollama:latest}"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/voice-assistant"
 STAMP="$STATE_DIR/ollama-last-used"
 WAIT_SECS="${RUBY_OLLAMA_WAIT:-90}"
+# How long a published port may stay silent before falling back to host net.
+PUBLISH_SECS="${RUBY_OLLAMA_PUBLISH_SECS:-10}"
 # Small instruct model for the intent router (strict JSON, no reasoning).
 ROUTER_MODEL="${RUBY_ROUTER_MODEL:-qwen2.5:1.5b}"
 
@@ -27,6 +36,8 @@ host_port() {
 }
 
 probe() { curl -sf -m 2 "$BASE/api/tags" >/dev/null 2>&1; }
+
+running() { [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null)" == "true" ]]; }
 
 ensure_router_model() {
     [[ -n $ROUTER_MODEL ]] || return 0
@@ -43,6 +54,34 @@ mark_used() {
     date +%s >"$STAMP" 2>/dev/null || true
 }
 
+ready() {  # ready <seconds>: wait for the backend to answer
+    local deadline=$((SECONDS + $1))
+    while ((SECONDS < deadline)); do
+        probe && return 0
+        sleep 0.5
+    done
+    return 1
+}
+
+create_container() {  # create_container published|host
+    local mode="$1"
+    docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+    if [[ "$mode" == host ]]; then
+        docker run -d --name "$CONTAINER" --rm \
+            --label ruby.ephemeral=1 \
+            --network host \
+            -e "OLLAMA_HOST=127.0.0.1:${PORT}" \
+            -v "$CACHE:/root/.ollama" \
+            --pull never "$IMAGE" >/dev/null
+    else
+        docker run -d --name "$CONTAINER" --rm \
+            --label ruby.ephemeral=1 \
+            -p "127.0.0.1:${PORT}:11434" \
+            -v "$CACHE:/root/.ollama" \
+            --pull never "$IMAGE" >/dev/null
+    fi
+}
+
 if probe; then
     mark_used
     ensure_router_model
@@ -57,30 +96,44 @@ command -v docker >/dev/null 2>&1 || {
 PORT="$(host_port)"
 mkdir -p "$CACHE"
 
-# Reuse the container if it already exists; recreate only when it cannot run.
+# An existing container that cannot answer is usually a stale/broken mapping:
+# replace it rather than waiting on a port that will never work.
 if docker container inspect "$CONTAINER" >/dev/null 2>&1; then
-    if [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null)" != "true" ]]; then
-        docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
-    fi
-fi
-
-if ! docker container inspect "$CONTAINER" >/dev/null 2>&1; then
-    docker run -d --name "$CONTAINER" --rm \
-        --label ruby.ephemeral=1 \
-        -p "127.0.0.1:${PORT}:11434" \
-        -v "$CACHE:/root/.ollama" \
-        --pull never "$IMAGE" >/dev/null
-fi
-
-deadline=$((SECONDS + WAIT_SECS))
-while ((SECONDS < deadline)); do
-    if probe; then
+    if running && ready 2; then
         mark_used
         ensure_router_model
         exit 0
     fi
-    sleep 1
-done
+    docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+fi
+
+MODE="${RUBY_OLLAMA_NETWORK:-published}"
+[[ "$MODE" == host || "$MODE" == published ]] || MODE=published
+create_container "$MODE" || {
+    echo "ruby-ollama-up: could not start $CONTAINER" >&2
+    exit 1
+}
+
+if ready "$PUBLISH_SECS"; then
+    mark_used
+    ensure_router_model
+    exit 0
+fi
+
+# Published port never answered though the container is up: the host firewall
+# is dropping bridge traffic. Host networking bypasses NAT entirely.
+if [[ "$MODE" == published ]]; then
+    echo "ruby-ollama-up: published port $PORT unreachable; retrying with host networking" >&2
+    create_container host || {
+        echo "ruby-ollama-up: could not start $CONTAINER in host mode" >&2
+        exit 1
+    }
+    if ready "$WAIT_SECS"; then
+        mark_used
+        ensure_router_model
+        exit 0
+    fi
+fi
 
 echo "ruby-ollama-up: backend did not become ready on $BASE" >&2
 exit 1

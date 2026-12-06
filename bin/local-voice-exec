@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline voice router: text -> Hyprland 0.56+ Lua dispatch or app launch via Ollama qwen2.5:3b."""
+"""Offline voice router: text -> Hyprland 0.56+ Lua dispatch or app launch via the local Ollama router model."""
 import sys
 import json
 import os
@@ -236,6 +236,13 @@ SELFTEST_CASES = (
     "how do you say good morning in spanish",
     "search the web for llamas",
     "open youtube",
+    # Websites by name / URL (deterministic, no LLM round-trip).
+    "open bing.com",
+    "open github.com",
+    "open google",
+    "go to reddit.com",
+    "open bing dot com",
+    "open 192.168.1.1",
     "copy this code: print(1)",
     "read my clipboard",
     "take a screenshot",
@@ -455,6 +462,52 @@ def _resolve_app(query: str) -> str | None:
 STATE_DIR = Path.home() / ".local/state/voice-assistant"
 SHARE_DIR = Path.home() / ".local/share/voice-assistant"
 TRANSCRIPT_LOG = SHARE_DIR / "transcript.jsonl"
+
+# --- multilingual -----------------------------------------------------------
+# Ruby's primary language is always English; she additionally reads, tracks and
+# speaks Russian, Arabic, French and Spanish (see bin/ruby-language.py).
+LANGUAGE_HELPER = Path(__file__).resolve().parent / "ruby-language.py"
+if not LANGUAGE_HELPER.is_file():
+    LANGUAGE_HELPER = Path.home() / ".local/bin/ruby-language.py"
+SUPPORTED_LANGUAGES = ("en", "ru", "ar", "fr", "es")
+
+
+def _language_module():
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ruby_language", LANGUAGE_HELPER)
+        mod = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
+
+
+def _lang_note(text: str, kind: str = "utterance", track: str = "") -> None:
+    """Record what language we just heard (best-effort, never blocks)."""
+    if REHEARSAL or not text:
+        return
+    try:
+        cmd = "track" if kind == "track" or track else "note"
+        payload = (track or text).strip() if track else text
+        subprocess.run([sys.executable, str(LANGUAGE_HELPER), cmd, payload],
+                       capture_output=True, timeout=5, stdin=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def _language_prompt() -> str:
+    mod = _language_module()
+    if mod is None:
+        return ("Reply in English. Understand English, Russian, Arabic, French and Spanish. "
+                "Never translate a song, artist or track name that is not in English; read it exactly as given.")
+    try:
+        return mod.prompt_line()
+    except Exception:
+        return "Reply in English. Understand English, Russian, Arabic, French and Spanish."
+
+
 
 _TRANSCRIPT = {"heard": "", "matched_intent": "", "tool_calls": [], "response": "", "route": ""}
 
@@ -1550,7 +1603,9 @@ def _handle_shazam(norm: str) -> bool:
     if not title:
         _confirm("I couldn't identify that song — try turning it up or moving closer.")
         return True
-    spoken = f"That's {artist} — {title}." if artist else f"That's {title}."
+    track_name = f"{artist} — {title}" if artist else title
+    spoken = f"That's {track_name}."
+    _lang_note(track_name, kind="track", track=track_name)
     _confirm(spoken[:200])
     return True
 
@@ -1589,6 +1644,7 @@ def _handle_media(norm: str) -> bool:
             return True
         meta = _run(["playerctl", "metadata", "--format", "{{artist}} - {{title}}"], timeout=4)
         meta = meta.strip(" -")[:160] or "Something is playing."
+        _lang_note(meta, kind="track", track=meta)
         _confirm(f"Playing: {meta}.")
         return True
     if re.search(r"\bnext (track|song)|skip (this|the )?(track|song|video|it)?\b", norm):
@@ -2884,8 +2940,39 @@ def _active_workspace_id() -> int | None:
     return None
 
 
+_BROWSER_EXE_HINTS = (
+    "firefox-nightly", "firefox", "librewolf", "zen", "brave", "chromium",
+    "google-chrome", "chrome", "vivaldi", "microsoft-edge", "opera",
+    "epiphany", "falkon", "qutebrowser",
+)
+
+
+def _client_browser_cmd(client: dict) -> str | None:
+    """The browser command actually running in that window.
+
+    Class-name tables get this wrong: a `firefox-nightly` window matched
+    "firefox", so a URL was handed to /usr/bin/firefox — a different profile
+    that may not even be running. Resolve the process image instead, then map
+    it back to the launcher that exists on PATH (firefox-bin needs the
+    firefox-nightly wrapper for its libraries).
+    """
+    pid = client.get("pid")
+    if not pid:
+        return None
+    try:
+        exe = os.readlink(f"/proc/{int(pid)}/exe").replace(" (deleted)", "")
+    except OSError:
+        return None
+    low = exe.lower()
+    # Longest/most specific names first so firefox-nightly wins over firefox.
+    for hint in _BROWSER_EXE_HINTS:
+        if hint in low and shutil.which(hint):
+            return hint
+    return None
+
+
 def _browser_on_current_workspace() -> str | None:
-    """Return a browser binary to reuse on the active workspace, or None."""
+    """Return a browser command to reuse on the active workspace, or None."""
     ws = _active_workspace_id()
     if ws is None:
         return None
@@ -2902,6 +2989,9 @@ def _browser_on_current_workspace() -> str | None:
                 continue
         except Exception:
             continue
+        cmd = _client_browser_cmd(c)
+        if cmd:
+            return cmd
         cls = " ".join([
             str(c.get("class") or ""),
             str(c.get("initialClass") or ""),
@@ -2909,9 +2999,9 @@ def _browser_on_current_workspace() -> str | None:
         ]).lower()
         for needle, cmds in _BROWSER_CLASS_CMDS:
             if needle in cls:
-                for cmd in cmds:
-                    if shutil.which(cmd):
-                        return cmd
+                for cand in cmds:
+                    if shutil.which(cand):
+                        return cand
     return None
 
 
@@ -2923,19 +3013,29 @@ def _open_url(url: str, *, prefer_current_workspace: bool = True) -> bool:
         browser = _browser_on_current_workspace()
         if browser:
             try:
-                # Reuse existing browser session/window (opens as a tab there).
-                subprocess.Popen([browser, url], stdin=subprocess.DEVNULL,
+                # Reuse the running browser. Firefox needs -new-tab to FOCUS the
+                # page; a bare URL opens it in the background and the user sees
+                # nothing happen. Chromium opens/focuses a tab from a bare URL.
+                base = os.path.basename(browser).lower()
+                argv = [browser]
+                if base.startswith(("firefox", "librewolf", "zen", "waterfox")):
+                    argv.append("-new-tab")
+                argv.append(url)
+                subprocess.Popen(argv, stdin=subprocess.DEVNULL,
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                  start_new_session=True)
                 return True
             except Exception:
                 pass
     for cmd, argv in (
-        ("firefox", ["firefox", "--new-window", url]),
-        ("chromium", ["chromium", "--new-window", url]),
-        ("google-chrome-stable", ["google-chrome-stable", "--new-window", url]),
-        ("google-chrome", ["google-chrome", "--new-window", url]),
-        ("brave", ["brave", "--new-window", url]),
+        ("firefox-nightly", ["firefox-nightly", "-new-tab", url]),
+        ("firefox", ["firefox", "-new-tab", url]),
+        ("librewolf", ["librewolf", "-new-tab", url]),
+        ("zen-browser", ["zen-browser", url]),
+        ("chromium", ["chromium", url]),
+        ("google-chrome-stable", ["google-chrome-stable", url]),
+        ("google-chrome", ["google-chrome", url]),
+        ("brave", ["brave", url]),
     ):
         if shutil.which(cmd):
             try:
@@ -3005,6 +3105,103 @@ def _handle_translate(norm: str) -> bool:
     return True
 
 
+# Sites people ask for by name when no local app provides them. Spotify,
+# GitHub Desktop and friends are deliberately absent: those are real apps, and
+# the local-app guard in _handle_open_site keeps "open spotify" launching the app.
+SITE_ALIASES = {
+    "google": "https://www.google.com",
+    "bing": "https://www.bing.com",
+    "duckduckgo": "https://duckduckgo.com",
+    "ddg": "https://duckduckgo.com",
+    "youtube": "https://www.youtube.com",
+    "github": "https://github.com",
+    "gitlab": "https://gitlab.com",
+    "stackoverflow": "https://stackoverflow.com",
+    "stack overflow": "https://stackoverflow.com",
+    "reddit": "https://www.reddit.com",
+    "wikipedia": "https://www.wikipedia.org",
+    "wiki": "https://www.wikipedia.org",
+    "hacker news": "https://news.ycombinator.com",
+    "amazon": "https://www.amazon.com",
+    "netflix": "https://www.netflix.com",
+    "twitch": "https://www.twitch.tv",
+    "maps": "https://www.openstreetmap.org",
+    "openstreetmap": "https://www.openstreetmap.org",
+    "weather": "https://wttr.in",
+    "gmail": "https://mail.google.com",
+    "outlook": "https://outlook.live.com",
+    "facebook": "https://www.facebook.com",
+    "instagram": "https://www.instagram.com",
+    "twitter": "https://x.com",
+    "x": "https://x.com",
+    "chatgpt": "https://chat.openai.com",
+    "claude": "https://claude.ai",
+    "pypi": "https://pypi.org",
+    "arch wiki": "https://wiki.archlinux.org",
+}
+
+# "open bing.com" / "go to github.com" / a bare "youtube.com".
+_OPEN_VERB_RE = re.compile(
+    r"^(?:please\s+)?(?:open|launch|go to|goto|visit|take me to|bring up|pull up|show me)\s+"
+    r"(?:up\s+|the\s+|a\s+|an\s+)?(.+)$")
+_DOMAIN_RE = re.compile(
+    r"^(?:(?:https?://)?(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}"
+    r"|(?:\d{1,3}\.){3}\d{1,3})(?::\d{2,5})?(?:[/?#]\S*)?$", re.I)
+
+
+def _spoken_url(text: str) -> str:
+    """Repair what whisper does to spoken addresses: 'dot', stray spaces."""
+    t = (text or "").strip().lower()
+    t = re.sub(r"\s+dot\s*(com|org|net|io|edu|gov|co\s?uk|dev|ai)\b", r".\1", t)
+    t = re.sub(r"\s+dot\s+", ".", t)
+    t = re.sub(r"\s*dot\s*", ".", t)
+    t = re.sub(r"\s*\.\s*", ".", t)
+    t = re.sub(r"\s*/\s*", "/", t)
+    t = re.sub(r"\s+", "", t)
+    return t.strip(" ,.!?")
+
+
+def _pretty_site(url: str) -> str:
+    label = re.sub(r"^https?://", "", url).rstrip("/")
+    label = re.sub(r"^www\.", "", label)
+    return label
+
+
+def _handle_open_site(norm: str) -> bool:
+    """Open a URL / well-known site without an LLM round-trip.
+
+    This is the everyday case ("open bing.com", "go to github.com") that used to
+    fall through to the local brain — which then hung when the backend was down.
+    """
+    m = _OPEN_VERB_RE.match(norm)
+    target = _spoken_url(m.group(1)) if m else ""
+    if not target:
+        bare = _spoken_url(norm)
+        target = bare if _DOMAIN_RE.match(bare) else ""
+    if not target or len(target) > 200:
+        return False
+
+    if _DOMAIN_RE.match(target):
+        url = target if target.startswith("http") else "https://" + target
+    else:
+        key = re.sub(r"^(?:the|a|an)\s+", "", target).strip()
+        url = SITE_ALIASES.get(key, "")
+        if not url:
+            return False
+        # A real local app always wins over a website of the same name.
+        if key in APP_ALIASES or shutil.which(key) or _desktop_argv_for(key):
+            return False
+    if REHEARSAL:
+        print(f"URL\t{url}")
+        _confirm(f"Opening {_pretty_site(url)}")
+        return True
+    if _open_url(url):
+        _confirm(f"Opening {_pretty_site(url)}")
+        return True
+    _confirm("Sorry, no browser to open that with.")
+    return True
+
+
 def _handle_web(norm: str) -> bool:
     from urllib.parse import quote_plus
     # Direct YouTube (incl. graceful playlist limit).
@@ -3017,6 +3214,9 @@ def _handle_web(norm: str) -> bool:
         if _open_url("https://www.youtube.com"):
             _confirm("YouTube is open — I can't reach your playlists offline, Sir.")
             return True
+    # Open a site by URL or well-known name (no LLM, works offline).
+    if _handle_open_site(norm):
+        return True
     # General web search: open browser for quick lookup, unless the user asked
     # to be told/summarized (that becomes an AI+web answer handled elsewhere).
     m = re.search(r"\bsearch (?:the web )?(?:for )?(.+)|google (.+)|look up (.+)|who won (.+)|define (\w+)\b", norm)
@@ -4382,7 +4582,7 @@ def _try_tool_calling_agent(prompt: str, history: list[dict] | None = None) -> s
 
 def ask_ai(question: str, context: str = "", history: list[dict] | None = None) -> str | None:
     """Answer an open-ended question: cloud first (if enabled), else local."""
-    sysmsg = _QA_SYSTEM.format(name=_NAME) + _personality_prompt()
+    sysmsg = _QA_SYSTEM.format(name=_NAME) + _personality_prompt() + _language_prompt() + " "
     if context:
         user = f"Context:\n{context[:2200]}\n\nQuestion: {question}"
     else:
@@ -4728,6 +4928,9 @@ if RAW_ARG.startswith("--resolve="):
 
 # Strip a leading address ("Ruby, ...", "hey Ruby") so routing sees the command.
 prompt = _strip_assistant_name(prompt)
+
+# Track which language she hears (Russian/Arabic/French/Spanish/English).
+_lang_note(prompt)
 
 # Deterministic intents first: chit-chat + everyday tasks (no hallucination,
 # no launcher misfires — "hi" is a greeting, not Avahi). Then fast app launch,

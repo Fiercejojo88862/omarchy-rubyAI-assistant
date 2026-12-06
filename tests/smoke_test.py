@@ -23,7 +23,7 @@ EXEC = REPO / "bin" / "local-voice-exec"
 # (command, expected_substrings_any_of_these_lists)
 # Each inner tuple means: at least one of these substrings must appear in output.
 CASES = [
-    ("volume 30", [("HANDLER\tmedia", "HANDLER\tdevice", "LLM\tqwen2.5:3b", "volume")]),
+    ("volume 30", [("HANDLER\tmedia", "HANDLER\tdevice", "LLM\tqwen2.5:1.5b", "volume")]),
     ("mute", [("HANDLER\tmedia", "HANDLER\tdevice", "mute")]),
     ("unmute", [("HANDLER\tmedia", "HANDLER\tdevice", "mute")]),
     ("stop talking", [("HANDLER\tmoods", "HANDLER\tconversational", "Silent", "Quiet")]),
@@ -34,6 +34,13 @@ CASES = [
     ("what's the weather", [("HANDLER\tweather",)]),
     ("open firefox", [("HANDLER\tlaunch", "LAUNCH\tfirefox")]),
     ("open terminal", [("HANDLER\tlaunch", "LAUNCH\tkitty", "LAUNCH\tgnome-terminal", "LAUNCH\talacritty")]),
+    # Websites are deterministic: no LLM round-trip, so a dead brain can't
+    # swallow "open <site>".
+    ("open bing.com", [("URL\thttps://bing.com", "HANDLER\topen_site")]),
+    ("open github.com", [("URL\thttps://github.com",)]),
+    ("open google", [("URL\thttps://www.google.com",)]),
+    ("go to reddit.com", [("URL\thttps://reddit.com",)]),
+    ("search for llamas", [("URL\thttps://www.bing.com/search?q=llamas",)]),
     ("lock the screen", [("HANDLER\tsystem", "lock")]),
     ("take a note: buy milk", [("HANDLER\tnotes", "Noted")]),
     ("show my notes", [("HANDLER\tnotes", "Notes")]),
@@ -41,7 +48,7 @@ CASES = [
     ("what's on my calendar", [("HANDLER\tcalendar",)]),
     ("check my containers", [("HANDLER\tdocker",)]),
     ("next song", [("HANDLER\tmedia",)]),
-    ("brightness 40", [("HANDLER\tdisplay", "HANDLER\tdevice", "LLM\tqwen2.5:3b")]),
+    ("brightness 40", [("HANDLER\tdisplay", "HANDLER\tdevice", "LLM\tqwen2.5:1.5b")]),
     ("hi", [("HANDLER\tconversational",)]),
     ("what song is this", [("HANDLER\tshazam",)]),
     ("shazam this", [("HANDLER\tshazam",)]),

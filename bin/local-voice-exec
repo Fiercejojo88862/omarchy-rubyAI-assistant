@@ -4487,15 +4487,46 @@ def _messages_to_prompt(messages: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def _llm_model_chain(primary: str) -> list[str]:
+    """Model order: primary (ruby-inkling) -> llama3 fallback -> no LLM.
+
+    The final "no LLM" step is not a model at all: callers then fall back to
+    Ruby's always-first local/deterministic voice path (local-voice +
+    local-voice-exec try_task_intent), so nothing hangs and nothing cloud.
+    """
+    conf: dict[str, str] = {}
+    try:
+        for line in (CONFIG_DIR / "voice.conf").read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            conf[key.strip().upper()] = val.strip()
+    except OSError:
+        pass
+    fallback = (os.environ.get("RUBY_LLM_FALLBACK_MODEL")
+                or conf.get("RUBY_LLM_FALLBACK_MODEL")
+                or conf.get("LLM_FALLBACK_MODEL")
+                or "llama3.2:3b").strip()
+    chain = [primary]
+    if fallback and fallback != primary:
+        chain.append(fallback)
+    return chain
+
+
 def _ollama_chat_messages(messages: list[dict], *, max_tokens: int = 300, timeout: float = 25.0,
-                          temperature: float = 0.4) -> str | None:
-    """Local Q&A via Ollama with full message history."""
+                          temperature: float = 0.4, model: str | None = None) -> str | None:
+    """Local Q&A via Ollama with full message history.
+
+    Tries the primary model (ruby-inkling) first, then falls back to the
+    llama3 model if inkling is unavailable; returns None so callers can fall
+    back to the local deterministic voice path. Nothing is sent to the cloud.
+    """
     if REHEARSAL:
         return None
     # Start the ephemeral backend if this entry point never did (push-to-talk).
     _ensure_local_ollama()
     timeout = 120 if (not timeout or timeout < 60) else timeout
-    model = _local_ollama_model()
     base = _ollama_base()
     system_text = "\n".join(
         str(m.get("content") or "") for m in (messages or [])
@@ -4505,26 +4536,33 @@ def _ollama_chat_messages(messages: list[dict], *, max_tokens: int = 300, timeou
     opts = {"temperature": temperature, "num_predict": max_tokens}
     if reasoning_effort.lower() not in ("", "off", "none", "default", "auto"):
         opts["reasoning_effort"] = reasoning_effort
-    # /api/generate, not /api/chat: the Inkling GGUF returns empty content over
-    # Ollama's chat endpoint, while generate returns the completion correctly.
-    payload = json.dumps({
-        "model": model,
-        "stream": False,
-        "system": (system_text + "\n\n" + _ANSWER_RULE).strip(),
-        "prompt": _messages_to_prompt(messages),
-        "options": opts,
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        base + "/api/generate",
-        data=payload,
-        headers={"Content-Type": "application/json"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        return _extract_answer(data.get("response") or "") or None
-    except Exception:
-        return None
+    prompt_text = _messages_to_prompt(messages)
+    system_full = (system_text + "\n\n" + _ANSWER_RULE).strip()
+    primary = model or _local_ollama_model()
+    for model_name in _llm_model_chain(primary):
+        # /api/generate, not /api/chat: the Inkling GGUF returns empty content
+        # over Ollama's chat endpoint, while generate returns it correctly.
+        payload = json.dumps({
+            "model": model_name,
+            "stream": False,
+            "system": system_full,
+            "prompt": prompt_text,
+            "options": opts,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            base + "/api/generate",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            answer = _extract_answer(data.get("response") or "") or None
+            if answer:
+                return answer
+        except Exception:
+            continue
+    return None
 
 
 _QA_SYSTEM = (
@@ -4667,7 +4705,29 @@ def _try_tool_calling_agent(prompt: str, history: list[dict] | None = None) -> s
         ans = (data.get("answer") or "").strip()
         if not ans and actions:
             ans = "Done."
-        return _speakable_answer(ans) if ans else None
+        if ans:
+            return _speakable_answer(ans)
+        # inkling -> llama3 model fallback for the tool-calling agent, without
+        # touching ruby_agent itself: re-run it with RUBY_OLLAMA_MODEL swapped.
+        chain = _llm_model_chain(_local_ollama_model())
+        if len(chain) > 1:
+            env = dict(os.environ)
+            env["RUBY_OLLAMA_MODEL"] = chain[1]
+            r2 = subprocess.run(
+                [sys.executable, str(agent_path), "--json", payload],
+                capture_output=True, text=True, timeout=70, env=env,
+            )
+            try:
+                data2 = json.loads((r2.stdout or "").strip() or "{}")
+            except Exception:
+                data2 = {}
+            if data2.get("ok"):
+                ans2 = (data2.get("answer") or "").strip()
+                actions2 = data2.get("actions") or []
+                if not ans2 and actions2:
+                    ans2 = "Done."
+                return _speakable_answer(ans2) if ans2 else None
+        return None
     except Exception:
         return None
 

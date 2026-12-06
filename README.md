@@ -19,6 +19,13 @@ Press **Insert** to talk (push-to-talk), or say **“Hey Ruby”** for hands-fre
 - **Local speech pipeline:** Whisper (`whisper-cli`) for STT and Piper for offline TTS (customizable voice/timing in `voice.conf` / Ruby Engine).
 - **Websites open without the brain:** "open bing.com", "go to github.com", "open google", or a bare "reddit.com" go straight to the browser (~100 ms, works with the LLM down). Spoken "dot" becomes a dot, bare domains and IPs work, and the running browser is reused — resolved from its actual process, so a `firefox-nightly` session gets the tab instead of a different `firefox` profile. Well-known names (`google`, `github`, `wikipedia`, `gmail`, `maps` → OpenStreetMap, …) are in `SITE_ALIASES`; a real app of the same name still wins ("open spotify" launches the app).
 
+### LLM fallback chain (inkling → llama3 → local voice)
+
+- **`OLLAMA_MODEL=ruby-inkling` first ("when possible").** `qwen2.5:1.5b` intent router separate.
+- **`RUBY_LLM_FALLBACK_MODEL`** (voice.conf or env) → default **`llama3.2:3b`** ("llama3"). When inkling can't load / errors / returns nothing, `_ollama_chat_messages` retries with llama3; the tool-calling agent (`ruby_agent.py`) is re-run with `RUBY_OLLAMA_MODEL=<fallback>`. Fallback is *local* Ollama, never cloud.
+- **Local voice fallback when no LLM answers:** nothing hangs. Ruby's **always-first local/deterministic voice path** (`local-voice` + `local-voice-exec` `try_task_intent` + `try_fast_launch`, no cloud, no brain) handles commands first, and `_handle_ai_question` returning nothing simply falls through to it. Chain is `ruby-inkling → llama3.2:3b → local-voice`.
+- **DJ voice** (`ruby-dj.py`) is separate and unaffected: `RUBY_DJ_MODEL`. 
+
 ### DJ voice (`bin/ruby-dj.py`, separate model)
 
 - **Ruby AI stays on her own brain** (`OLLAMA_MODEL=ruby-inkling`, `qwen2.5:1.5b` intent router, `RUBY_DJ_MODEL` untouched). **DJ voice is a separate, lightweight LLM path with its own model.**

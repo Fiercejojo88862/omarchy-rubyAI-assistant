@@ -150,7 +150,7 @@ doctor() {
     for f in local-voice local-voice-exec local-voice-tts local-voice-wake ruby-engine ruby-ollama-up ruby-ollama-down ruby-voiceprint.py; do
         if [[ -x "$BIN/$f" ]]; then ok "$BIN/$f"; else fail "$BIN/$f missing"; bad=$((bad+1)); fi
     done
-    for f in ruby-language.py ruby-tts-edge.py; do
+    for f in ruby-language.py ruby-tts-edge.py ruby-dj.py; do
         if [[ -x "$BIN/$f" ]]; then ok "$BIN/$f"; else fail "$BIN/$f missing"; bad=$((bad+1)); fi
     done
     if [[ -f "$HOME/.local/share/voxtype/models/ggml-large-v3-turbo.bin" \

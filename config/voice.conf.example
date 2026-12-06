@@ -81,4 +81,6 @@ VISION_MODEL=qwen2.5vl:3b
 OLLAMA_MODEL=ruby-inkling
 # Small instruct model for the intent router (strict JSON).
 ROUTER_MODEL=qwen2.5:1.5b
+# DJ voice: separate model for `dj mode`, independent of OLLAMA_MODEL.
+RUBY_DJ_MODEL=llama3.2:3b
 RUBY_OLLAMA_BASE_URL=http://127.0.0.1:11435

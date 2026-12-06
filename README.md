@@ -19,6 +19,16 @@ Press **Insert** to talk (push-to-talk), or say **“Hey Ruby”** for hands-fre
 - **Local speech pipeline:** Whisper (`whisper-cli`) for STT and Piper for offline TTS (customizable voice/timing in `voice.conf` / Ruby Engine).
 - **Websites open without the brain:** "open bing.com", "go to github.com", "open google", or a bare "reddit.com" go straight to the browser (~100 ms, works with the LLM down). Spoken "dot" becomes a dot, bare domains and IPs work, and the running browser is reused — resolved from its actual process, so a `firefox-nightly` session gets the tab instead of a different `firefox` profile. Well-known names (`google`, `github`, `wikipedia`, `gmail`, `maps` → OpenStreetMap, …) are in `SITE_ALIASES`; a real app of the same name still wins ("open spotify" launches the app).
 
+### DJ voice (`bin/ruby-dj.py`, separate model)
+
+- **Ruby AI stays on her own brain** (`OLLAMA_MODEL=ruby-inkling`, `qwen2.5:1.5b` intent router, `RUBY_DJ_MODEL` untouched). **DJ voice is a separate, lightweight LLM path with its own model.**
+- **`RUBY_DJ_MODEL`** (voice.conf or env) → default **`llama3.2:3b`**. `OLLAMA_MODEL` does not affect it. Backend = Ruby's ephemeral Ollama (`ruby-ollama-up`, `RUBY_OLLAMA_BASE_URL`, default `http://127.0.0.1:11435`); `ruby-dj.py` starts it on demand. No cloud. `ollama pull llama3.2:3b` (already pulled; on host + in Ruby's container).
+- **`dj mode on` / `dj off` / `dj status`** (also `be my dj`, `turn on the dj`, `start dj mode`, …). Only claims DJ-specific phrasing, so normal commands still work in DJ mode. Speaks in Ruby's voice; `ruby-mood` gets `dj`.
+- **`dj intro` / `intro this track`** — short hyped spoken intro for the current (`playerctl`) track. **Track/artist names are read verbatim in their own language/script — never translated, renamed or transliterated**; a verbatim copy is always appended, known names scrubbed from the model output. (llama3.2:3b is weaker than inkling and can occasionally sneak in an alias; the verbatim name always still appears.)
+- **`dj hype` / `pump me up` / `hype me up`** (in DJ mode) — short shout-out. **`dj chat <…>` / `dj ask` / `ask the dj`** — DJ-style chat about the music/mood, using current track + local recent-track history. **`what's playing`** in DJ mode → current track. **`dj model`**. CLI mirrors it.
+- **`dj history`** — local `~/.local/state/voice-assistant/dj_history.jsonl`. No biometrics, no cloud.
+- Tests: `bash tests/dj_test.sh`.
+
 ### Multilingual reading (`bin/ruby-language.py`)
 
 - **Primary language is always English.** Nothing switches Ruby out of English.

@@ -1696,6 +1696,67 @@ def _media_state() -> str:
     return ""
 
 
+def _handle_dj(norm: str, raw: str) -> bool:
+    """Ruby's DJ voice — a separate lightweight brain (RUBY_DJ_MODEL, default llama3.2:3b).
+
+    Ruby AI itself stays on her own model; this only powers DJ-mode music
+    chat, intros and track reading. Never translates track names. Only claims
+    DJ-specific phrasing, so normal commands keep working while DJ mode is on.
+    """
+    dj = Path(__file__).resolve().parent / "ruby-dj.py"
+    if not dj.is_file():
+        dj = Path.home() / ".local/bin/ruby-dj.py"
+    if not dj.is_file():
+        return False
+
+    def _run_dj(args, timeout=125):
+        try:
+            r = subprocess.run([sys.executable, str(dj), *args],
+                               capture_output=True, text=True, timeout=timeout,
+                               stdin=subprocess.DEVNULL)
+            return (r.stdout or "").strip()
+        except Exception:
+            return ""
+
+    def _say(text):
+        if text:
+            _confirm(text[:600])
+        return True
+
+    def _dj_mode() -> bool:
+        try:
+            return (STATE_DIR / "dj_mode").read_text().strip() == "1"
+        except OSError:
+            return False
+
+    # ---- mode on/off ----
+    if re.search(r"\bdj mode (on|start)\b|\bturn (on|up) (the )?dj\b|\bbe my dj\b|\bdj on\b|\bstart dj mode\b|\bactivate dj\b", norm):
+        _run_dj(["on"]); _set_mood("dj")
+        return _say("DJ mode on. What are we spinning?")
+    if re.search(r"\bdj mode (off|stop)\b|\bturn off (the )?dj\b|\bdj off\b|\bstop dj( mode)?\b|\bexit dj mode\b|\bdeactivate dj\b", norm):
+        _run_dj(["off"])
+        return _say("DJ mode off. Back to normal Ruby.")
+    if re.search(r"\bdj status\b|\bis dj mode\b|\bdj mode\?", norm):
+        return _say(f"DJ mode is {'on' if _dj_mode() else 'off'}. Model {_run_dj(['model']) or 'llama3.2:3b'}.")
+
+    dj_mode = _dj_mode()
+
+    # ---- DJ-specific actions ----
+    if re.search(r"\bdj intro\b|\bintro (this|the) (track|song)\b|\bintroduce (this|the) (track|song)\b", norm):
+        return _say(_run_dj(["intro"]) or "Let's go.")
+    if re.search(r"\bdj hype\b|\bdj shout\b", norm) or (dj_mode and re.search(r"\bhype me up\b|\bpump me up\b|\bhype\b", norm)):
+        return _say(_run_dj(["hype"]))
+    if re.search(r"\bdj chat\b|\bdj ask\b|\bask (the )?dj\b|\bdj,", norm):
+        msg = re.sub(r"^(dj chat|dj ask|ask (the )?dj|dj)\b[:,]?\s*", "", norm).strip()
+        return _say(_run_dj(["chat", raw or msg or norm]) or "Say again, I'm mixing.")
+    if dj_mode and re.search(r"\b(what'?s playing|what song is|currently playing|what track is)\b", norm):
+        track = _run_dj(["track"])
+        return _say(f"Spinning {track}." if track else "Nothing spinning right now.")
+    if dj_mode and re.search(r"\b(dj says|from my dj|dj,)\b", norm):
+        return _say(_run_dj(["chat", raw or norm]) or "Say again, I'm mixing.")
+    return False
+
+
 def _handle_display(norm: str) -> bool:
     m = re.search(r"brightness (to |at )?(\d{1,3})\s*%|set .*brightness to (\d{1,3})|(\d{1,3})\s*%.*bright", norm)
     if m:
@@ -4827,6 +4888,9 @@ def try_task_intent(raw: str) -> bool:
     # Affection first: "what's up babe"/"I love you babe" are pet-name talk,
     # not the scripted small-talk replies in _handle_conversational.
     if _handle_affection(norm):
+        return True
+    # DJ mode first: only claims DJ-specific phrasing; normal commands unaffected.
+    if _handle_dj(norm, raw):
         return True
     # Chit-chat first: greetings must beat every launcher ("hi" != an app).
     if _handle_conversational(norm):

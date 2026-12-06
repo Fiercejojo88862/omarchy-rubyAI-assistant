@@ -87,3 +87,9 @@ RUBY_OLLAMA_BASE_URL=http://127.0.0.1:11435
 
 # LLM fallback chain: ruby-inkling -> llama3 -> local voice. Ruby AI stays inkling-first.
 RUBY_LLM_FALLBACK_MODEL=llama3.2:3b
+
+# When connected to Wi-Fi, use this Ollama model (default Inkling-2-Mini).
+# Primary offline stays OLLAMA_MODEL=ruby-inkling; llama3.2:3b fallback unchanged.
+# RUBY_WIFI_MODEL=0 disables; RUBY_WIFI_MODEL_NAME overrides the model name.
+RUBY_WIFI_MODEL=1
+RUBY_WIFI_MODEL_NAME=Inkling-2-Mini

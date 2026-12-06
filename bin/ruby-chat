@@ -70,10 +70,36 @@ def _ollama_base() -> str:
     return base.rstrip("/")
 
 
+def _wifi_connected() -> bool:
+    """Wi-Fi connected (NetworkManager); best-effort, never blocks."""
+    import shutil as _sh
+    nmcli = _sh.which("nmcli")
+    if not nmcli:
+        return False
+    try:
+        r = subprocess.run([nmcli, "-t", "-f", "WIFI", "radio"], capture_output=True, text=True, timeout=4)
+        if (r.stdout or "").strip().lower() != "enabled":
+            return False
+        r = subprocess.run([nmcli, "-t", "-f", "STATE", "g"], capture_output=True, text=True, timeout=4)
+        if (r.stdout or "").strip().lower() != "connected":
+            return False
+        r = subprocess.run([nmcli, "-t", "-f", "TYPE", "c", "show", "--active"], capture_output=True, text=True, timeout=4)
+        types = {ln.strip().lower() for ln in (r.stdout or "").splitlines() if ln.strip()}
+        return bool(types & {"802-11-wireless", "wifi", "wireless"})
+    except Exception:
+        return False
+
+
 def _primary_model() -> str:
     conf = _conf()
-    return (os.environ.get("RUBY_OLLAMA_MODEL") or conf.get("OLLAMA_MODEL")
+    base = (os.environ.get("RUBY_OLLAMA_MODEL") or conf.get("OLLAMA_MODEL")
             or "ruby-inkling").strip() or "ruby-inkling"
+    # When connected to Wi-Fi, use Ollama Inkling-2-Mini (overridable/disable).
+    off = (os.environ.get("RUBY_WIFI_MODEL") or conf.get("RUBY_WIFI_MODEL") or "1").strip().lower() in ("0", "false", "no", "off")
+    if not off and _wifi_connected():
+        return (os.environ.get("RUBY_WIFI_MODEL_NAME") or conf.get("RUBY_WIFI_MODEL_NAME")
+                or conf.get("OLLAMA_WIFI_MODEL") or "Inkling-2-Mini").strip() or "Inkling-2-Mini"
+    return base
 
 
 def _fallback_model() -> str:

@@ -4369,8 +4369,40 @@ def _ollama_chat(system: str, user: str, *, max_tokens: int = 220, timeout: floa
     )
 
 
+def _wifi_connected() -> bool:
+    """True if NetworkManager reports Wi-Fi connected (a wireless link is up).
+
+    Best-effort and never blocks; any tooling/network failure -> False, so we
+    keep the local `ruby-inkling` default.
+    """
+    nmcli = shutil.which("nmcli")
+    if not nmcli:
+        return False
+    try:
+        r = subprocess.run([nmcli, "-t", "-f", "WIFI", "radio"],
+                           capture_output=True, text=True, timeout=4)
+        if (r.stdout or "").strip().lower() != "enabled":
+            return False
+        r = subprocess.run([nmcli, "-t", "-f", "STATE", "g"],
+                           capture_output=True, text=True, timeout=4)
+        if (r.stdout or "").strip().lower() != "connected":
+            return False
+        r = subprocess.run([nmcli, "-t", "-f", "TYPE", "c", "show", "--active"],
+                           capture_output=True, text=True, timeout=4)
+        types = {ln.strip().lower() for ln in (r.stdout or "").splitlines() if ln.strip()}
+        return bool(types & {"802-11-wireless", "wifi", "wireless"})
+    except Exception:
+        return False
+
+
 def _local_ollama_model() -> str:
-    """Local Ollama chat model: env (RUBY_OLLAMA_MODEL) > voice.conf (OLLAMA_MODEL) > ruby-inkling."""
+    """Local Ollama chat model.
+
+    On Wi-Fi: `RUBY_WIFI_MODEL` / `OLLAMA_WIFI_MODEL` / **`Inkling-2-Mini`**
+    (`RUBY_WIFI_MODEL=0` disables). Otherwise env `RUBY_OLLAMA_MODEL` >
+    voice.conf `OLLAMA_MODEL` > `ruby-inkling`. `ruby-inkling` (Ruby's tuned
+    Inkling-2-Mini build) stays the offline/primary fallback.
+    """
     conf: dict[str, str] = {}
     try:
         for line in (CONFIG_DIR / "voice.conf").read_text().splitlines():
@@ -4381,7 +4413,15 @@ def _local_ollama_model() -> str:
             conf[key.strip().upper()] = val.strip()
     except OSError:
         pass
-    return (os.environ.get("RUBY_OLLAMA_MODEL") or conf.get("OLLAMA_MODEL") or "ruby-inkling").strip() or "ruby-inkling"
+    explicit = (os.environ.get("RUBY_OLLAMA_MODEL") or conf.get("OLLAMA_MODEL") or "ruby-inkling").strip() or "ruby-inkling"
+    wifi_off = (os.environ.get("RUBY_WIFI_MODEL") or conf.get("RUBY_WIFI_MODEL", "1") or "1").strip().lower() in ("0", "false", "no", "off")
+    if not wifi_off and _wifi_connected():
+        wifi_model = (os.environ.get("RUBY_WIFI_MODEL_NAME")
+                      or conf.get("RUBY_WIFI_MODEL_NAME")
+                      or conf.get("OLLAMA_WIFI_MODEL")
+                      or "Inkling-2-Mini").strip()
+        return wifi_model or "Inkling-2-Mini"
+    return explicit
 
 
 def _router_model() -> str:
@@ -4685,9 +4725,11 @@ def _try_tool_calling_agent(prompt: str, history: list[dict] | None = None) -> s
             "history": (history or [])[-10:],
             "context": "",
         }, ensure_ascii=False)
+        env = dict(os.environ)
+        env["RUBY_OLLAMA_MODEL"] = _local_ollama_model()
         r = subprocess.run(
             [sys.executable, str(agent_path), "--json", payload],
-            capture_output=True, text=True, timeout=70,
+            capture_output=True, text=True, timeout=70, env=env,
         )
         if r.returncode != 0 and not (r.stdout or "").strip():
             return None

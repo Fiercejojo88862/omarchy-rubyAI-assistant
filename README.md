@@ -27,6 +27,12 @@ Press **Insert** to talk (push-to-talk), or say **“Hey Ruby”** for hands-fre
 - **Brain chain** same as Ruby: `ruby-inkling` → `llama3.2:3b` (`RUBY_LLM_FALLBACK_MODEL`); local Ollama; primary English; track names verbatim. 
 - Slash: `/remember /name /memory /relationship /clear /quit`.
 
+### Wi-Fi model preference (`Inkling-2-Mini`)
+
+- **Whenever connected to Wi-Fi, Ruby uses Ollama `Inkling-2-Mini`.** `_wifi_connected()` (`nmcli`, Wi-Fi enabled + `STATE=connected` + an active `802-11-wireless` connection, best-effort, never blocks). Offline/no-WiFi → primary `OLLAMA_MODEL=ruby-inkling`. `llama3.2:3b` llama3 fallback + local voice unchanged.
+- Model name override `RUBY_WIFI_MODEL_NAME` (or `OLLAMA_WIFI_MODEL`); disable `RUBY_WIFI_MODEL=0`. Default `Inkling-2-Mini`. `ruby-inkling` (Ruby's tuned Inkling-2-Mini + system-prompt build) remains available offline; `Inkling-2-Mini` is `ollama cp`'d in Ruby's container + host. Applied in `_local_ollama_model`, passed to `ruby_agent` (`RUBY_OLLAMA_MODEL`), and in `ruby-chat`.
+- Note: `ruby-inkling` **is** Ruby's custom Inkling-2-Mini build; `Inkling-2-Mini` uses stock weights + the global system prompt rather than the baked-in Ruby persona.
+
 ### LLM fallback chain (inkling → llama3 → local voice)
 
 - **`OLLAMA_MODEL=ruby-inkling` first ("when possible").** `qwen2.5:1.5b` intent router separate.

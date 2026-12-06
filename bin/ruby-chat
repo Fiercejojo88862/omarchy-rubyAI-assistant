@@ -307,12 +307,37 @@ def memory_block(query: str) -> str:
 
 
 def _extract_answer(text: str) -> str:
-    """Text after the LAST 'ANSWER:' marker (tolerates it mid-line + extra text)."""
-    text = (text or "").strip()
-    idx = text.rfind("ANSWER:")
-    if idx != -1:
-        return text[idx + len("ANSWER:"):].strip()
-    return text
+    """Extract the spoken reply from a model answer.
+
+    Prefers a line that STARTS with `ANSWER:`. Never mistakes an echoed
+    instruction (e.g. a quoted `'ANSWER:'` inside "starts with 'ANSWER:'...")
+    for the answer, and never returns the protocol reminder itself.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    marked: list[str] = []
+    for ln in raw.splitlines():
+        s = ln.strip()
+        if s.upper().startswith("ANSWER:"):
+            marked.append(s[len("ANSWER:"):].strip().strip("\"'").strip())
+    if marked:
+        return marked[-1]
+    # marker anywhere, incl. same line; skip a QUOTED 'ANSWER:' inside an echo
+    import re as _re
+    for match in reversed(list(_re.finditer(r"ANSWER:", raw))):
+        rest = raw[match.end():].lstrip()
+        if rest.startswith(("'", '"')):
+            continue
+        cand = rest.split("\n")[0].strip().strip("\"'").strip()
+        if cand:
+            return cand
+    # No marker: drop meta/instruction lines, return what's actually left.
+    meta = ("starts with", "final line", "spoken reply", "never add anything",
+            "think silently", "no markdown", "answer:", "ensure", "output only")
+    kept = [ln.strip("\"'").strip() for ln in raw.splitlines()
+            if ln.strip() and not any(m in ln.lower() for m in meta)]
+    return "\n".join(kept).strip()
 
 
 def _llm_raw(messages: list[dict], max_tokens: int = 600, timeout: float = 120.0) -> str | None:

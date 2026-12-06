@@ -22,6 +22,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -117,20 +118,96 @@ def _memory_module():
 
 
 # --------------------------------------------------------------------------- #
-def load_history() -> list[dict]:
+SESSIONS_DIR = STATE_DIR / "ruby-chat-sessions"
+CURRENT_FILE = STATE_DIR / "ruby-chat-current"
+
+
+def _session_path(session_id: str) -> Path:
+    safe = re.sub(r"[^a-zA-Z0-9_-]", "", session_id or "")
+    return SESSIONS_DIR / (safe + ".json")
+
+
+def current_session() -> str:
     try:
-        data = json.loads(CHAT_FILE.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
+        sid = CURRENT_FILE.read_text(encoding="utf-8").strip()
+        return sid or "main"
+    except OSError:
+        return "main"
+
+
+def _set_current(session_id: str) -> None:
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        CURRENT_FILE.write_text(session_id, encoding="utf-8")
+    except OSError:
+        pass
+
+
+def load_history() -> list[dict]:
+    sid = current_session()
+    path = _session_path(sid)
+    src = path if path.is_file() else CHAT_FILE  # migrate legacy single-file chat
+    try:
+        data = json.loads(src.read_text(encoding="utf-8"))
+        hist = data.get("messages") if isinstance(data, dict) else data
+        return hist if isinstance(hist, list) else []
     except (OSError, ValueError):
         return []
 
 
 def save_history(hist: list[dict]) -> None:
+    sid = current_session()
     try:
+        SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
         STATE_DIR.mkdir(parents=True, exist_ok=True)
+        title = next((m.get("content", "")[:60] for m in hist if m.get("role") == "user" and m.get("content")), "Chat")
+        path = _session_path(sid)
+        existing = {}
+        if path.is_file():
+            try:
+                existing = json.loads(path.read_text(encoding="utf-8"))
+            except ValueError:
+                existing = {}
+        payload = {"id": sid, "title": title or "Chat",
+                   "created": existing.get("created") or time.strftime("%Y-%m-%dT%H:%M:%S"),
+                   "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                   "messages": hist[-MAX_TURNS:]}
+        path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         CHAT_FILE.write_text(json.dumps(hist[-MAX_TURNS:], ensure_ascii=False), encoding="utf-8")
     except OSError:
         pass
+
+
+def list_sessions(limit: int = 30) -> list[dict]:
+    out = []
+    try:
+        for p in SESSIONS_DIR.glob("*.json"):
+            try:
+                d = json.loads(p.read_text(encoding="utf-8"))
+            except ValueError:
+                continue
+            msgs = d.get("messages") or []
+            out.append({"id": d.get("id") or p.stem,
+                        "title": d.get("title") or (msgs[0].get("content", "Chat")[:60] if msgs else "Chat"),
+                        "updated": d.get("updated", ""), "count": len(msgs)})
+    except OSError:
+        pass
+    out.sort(key=lambda s: s.get("updated", ""), reverse=True)
+    return out[:limit]
+
+
+def new_session() -> str:
+    sid = "chat-" + time.strftime("%Y%m%d-%H%M%S")
+    _set_current(sid)
+    try:
+        SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return sid
+
+
+def open_session(session_id: str) -> None:
+    _set_current(session_id)
 
 
 def load_relationship() -> dict:
@@ -278,6 +355,9 @@ def ask(text: str, *, history: list[dict] | None = None, relationship: dict | No
     messages += [m for m in hist[-MAX_TURNS:] if m.get("role") in ("user", "assistant")]
     messages.append({"role": "user", "content": text})
     ans = _llm(messages)
+    if not ans:
+        _ensure_backend(timeout=60)
+        ans = _llm(messages)
     return ans or "Sorry, I can't reach my brain right now — try again in a moment."
 
 
@@ -306,7 +386,11 @@ def _memory_add(user: str) -> None:
         mem.init_db()
     except Exception:
         pass
-    for fact in _extract_facts(user):
+    try:
+        facts = _extract_facts(user)
+    except Exception:
+        facts = []
+    for fact in facts:
         try:
             mem.add_entry(fact, tag="relationship", source="ruby-chat", embed=False)
         except Exception:
@@ -322,11 +406,8 @@ def _extract_facts(user_msg: str) -> list[str]:
     low = m.lower()
     if low.startswith(("/", "what", "how", "why", "when", "where", "who", "can", "do ", "did", "is ", "are ", "tell me")) and m.endswith("?"):
         return []
-    # Only call the model for plausible statements of fact.
-    trigger = ("i am", "i'm", "my name", "i like", "i love", "i hate", "i prefer", "i work",
-               "i live", "i study", "i have", "i'm ", "i go", "my favorite", "my favourite",
-               "i drive", "i own", "i need", "remember", "call me", "i used to", "i don't")
-    if not any(k in low for k in trigger):
+    # Skip slash commands; otherwise let the model decide what is worth remembering.
+    if low.startswith("/"):
         return []
     out = _llm_raw([
         {"role": "system", "content":
@@ -431,78 +512,225 @@ def main() -> int:
     return run_app()
 
 
+def _ruby_image() -> str:
+    here = Path(__file__).resolve().parent.parent
+    for cand in (here / "assets" / "ruby-assistant.png",
+                 here / "assets" / "ruby-assistant.jpg",
+                 here / "assets" / "ruby-icon.jpg",
+                 here / "icons" / "hicolor" / "256x256" / "apps" / "ruby-engine.png",
+                 Path.home() / ".local/share/icons/hicolor/256x256/apps/ruby-engine.png"):
+        if cand.is_file():
+            return str(cand)
+    return ""
+
+
+RUBY_CSS = b"""
+@define-color accent_color #ff5c8a;
+@define-color accent_bg_color #ff3d7f;
+@define-color accent_fg_color #ffffff;
+@define-color window_bg_color #1b1230;
+@define-color view_bg_color #241842;
+@define-color card_bg_color #2c1f4d;
+@define-color popover_bg_color #2c1f4d;
+@define-color headerbar_bg_color #160e28;
+@define-color sidebar_bg_color #150d26;
+window { background-image: linear-gradient(160deg, #1b1230 0%, #2a1450 55%, #120a24 100%); }
+label { color: #f3ecff; }
+.caption { color: #c9b8e8; }
+.ruby-face { border-radius: 18px; box-shadow: 0 0 0 3px #ff5c8a, 0 6px 20px rgba(255,93,138,0.45); }
+.sidebar { background-color: rgba(20,12,40,0.7); border-right: 1px solid rgba(255,93,138,0.25); }
+.sidebar list { background-color: transparent; }
+.sidebar row { border-radius: 12px; margin: 3px 8px; padding: 6px; }
+.sidebar row:selected, .sidebar row:hover { background-color: rgba(255,61,127,0.25); }
+.chat-bubble { border-radius: 16px; padding: 8px 12px; margin: 2px 6px; }
+.user-bubble { background-color: #ff3d7f; color: #ffffff; }
+.user-bubble label { color: #ffffff; }
+.ruby-bubble { background-color: #3a2465; border: 1px solid rgba(255,93,138,0.35); }
+.thinking { color: #ffb3cf; }
+.send-btn { background-color: #ff3d7f; color: white; border-radius: 999px; padding: 8px 14px; }
+.new-chat-btn { background-color: rgba(255,61,127,0.18); color: #ffd7e6; border-radius: 12px; margin: 8px; padding: 8px; }
+.entry { background-color: #2c1f4d; color: #f3ecff; border-radius: 999px; padding: 8px 14px; border: 1px solid rgba(255,93,138,0.4); }
+headerbar { background-color: rgba(20,12,40,0.85); }
+"""
+
+
 def run_app() -> int:
     try:
         import gi
         gi.require_version("Gtk", "4.0")
         gi.require_version("Adw", "1")
-        from gi.repository import Adw, Gtk, GLib  # noqa: F401
+        from gi.repository import Adw, Gdk, Gtk, GLib  # noqa: F401
     except Exception as exc:
         print(f"Ruby Chat: GTK4/Adwaita unavailable ({exc}); falling back to --cli", file=sys.stderr)
         repl(); return 0
 
     class ChatWindow(Adw.ApplicationWindow):
         def __init__(self, app):
-            super().__init__(application=app, title=f"{NAME} Chat", default_width=560, default_height=680)
+            super().__init__(application=app, title=f"{NAME} Chat", default_width=760, default_height=720)
             self.hist = load_history()
-            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=8, margin_bottom=8, margin_start=8, margin_end=8)
-            self.set_content(box)
 
+            provider = Gtk.CssProvider()
+            provider.load_from_data(RUBY_CSS)
+            Gtk.StyleContext.add_provider_for_display(
+                Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+            split = Adw.NavigationSplitView()
+            split.set_min_sidebar_width(220)
+            split.set_max_sidebar_width(320)
+            self.set_content(split)
+
+            # ---- sidebar ----
+            sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            sidebar.add_css_class("sidebar")
+            sidebar.set_size_request(240, -1)
+
+            face = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, margin_top=14, margin_start=12, margin_end=12)
+            img_path = _ruby_image()
+            if img_path:
+                try:
+                    texture = Gdk.Texture.new_from_filename(img_path)
+                    pic = Gtk.Picture.new_for_paintable(texture)
+                    pic.set_size_request(96, 96)
+                    pic.set_content_fit(Gtk.ContentFit.COVER)
+                    pic.set_can_shrink(True)
+                    pic.add_css_class("ruby-face")
+                    pic.set_halign(Gtk.Align.START)
+                    face.append(pic)
+                except Exception:
+                    pass
+            face.append(Gtk.Label(label=NAME, xalign=0.0, css_classes=["title-2"]))
+            face.append(Gtk.Label(label="your fun local companion", xalign=0.0, css_classes=["caption"]))
+            sidebar.append(face)
+
+            new_btn = Gtk.Button(label="＋ New chat")
+            new_btn.add_css_class("new-chat-btn")
+            new_btn.connect("clicked", self.on_new_chat)
+            sidebar.append(new_btn)
+
+            recent_label = Gtk.Label(label="Recent chats", xalign=0.0, margin_start=12, css_classes=["caption"])
+            sidebar.append(recent_label)
+
+            scroll = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
+            self.session_list = Gtk.ListBox(css_classes=["navigation-sidebar"])
+            self.session_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+            self.session_list.connect("row-activated", self.on_open_session)
+            scroll.set_child(self.session_list)
+            sidebar.append(scroll)
+
+            sidebar_page = Adw.NavigationPage(title=NAME, child=sidebar)
+            split.set_sidebar(sidebar_page)
+
+            # ---- content ----
+            content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8,
+                              margin_top=8, margin_bottom=8, margin_start=10, margin_end=10)
             header = Adw.HeaderBar()
-            header.set_title_widget(Gtk.Label(label=f"{NAME} Chat"))
             title_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             title_box.append(Gtk.Image.new_from_icon_name("face-smile-symbolic"))
             title_box.append(Gtk.Label(label=f"{NAME} Chat"))
             header.set_title_widget(title_box)
-            clear = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text="Clear chat (keeps memory)")
+            clear = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text="Clear this chat (keeps memory)")
             clear.connect("clicked", self.on_clear)
             header.pack_end(clear)
-            box.append(header)
+            content.append(header)
 
             scrolled = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
-            self.list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=8, margin_bottom=8, margin_start=4, margin_end=4)
+            self.list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8,
+                                margin_top=8, margin_bottom=8, margin_start=4, margin_end=4)
             scrolled.set_child(self.list)
-            box.append(scrolled)
+            content.append(scrolled)
             self.scrolled = scrolled
 
-            for m in self.hist[-20:]:
-                self.add_bubble(m.get("role", "user"), m.get("content", ""))
-
             entry_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-            self.entry = Gtk.Entry(hexpand=True, placeholder_text=f"Say something to {NAME}…  /remember to save a fact")
+            self.entry = Gtk.Entry(hexpand=True, placeholder_text=f"Say something to {NAME}…  /remember saves a fact")
+            self.entry.add_css_class("entry")
             self.entry.connect("activate", self.on_send)
-            send = Gtk.Button(icon_name="document-send-symbolic", tooltip_text="Send")
+            send = Gtk.Button(label="Send", tooltip_text="Send")
+            send.add_css_class("send-btn")
             send.connect("clicked", self.on_send)
             entry_row.append(self.entry)
             entry_row.append(send)
-            box.append(entry_row)
+            content.append(entry_row)
 
-        def add_bubble(self, role, text):
-            if not text:
+            content_page = Adw.NavigationPage(title=f"{NAME} Chat", child=content)
+            split.set_content(content_page)
+
+            for m in self.hist[-30:]:
+                self.add_bubble(m.get("role", "user"), m.get("content", ""))
+            self.refresh_sessions()
+            self.entry.grab_focus()
+
+        # ---- recent chats ----
+        def refresh_sessions(self, *_):
+            child = self.session_list.get_first_child()
+            while child:
+                nxt = child.get_next_sibling()
+                self.session_list.remove(child)
+                child = nxt
+            cur = current_session()
+            for s in list_sessions():
+                row = Gtk.ListBoxRow()
+                box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, margin_top=4, margin_bottom=4, margin_start=8, margin_end=8)
+                title = s["title"] or "Chat"
+                box.append(Gtk.Label(label=title, xalign=0.0, wrap=True, max_width_chars=28, css_classes=["body"]))
+                sub = Gtk.Label(label=(s.get("updated", "") or "").replace("T", " "), xalign=0.0, css_classes=["caption"])
+                box.append(sub)
+                row.set_child(box)
+                row.session_id = s["id"]
+                if s["id"] == cur:
+                    self.session_list.select_row(row)
+                self.session_list.append(row)
+
+        def on_new_chat(self, *_):
+            new_session()
+            self.on_clear(save=True)
+
+        def on_open_session(self, _list, row, *_):
+            sid = getattr(row, "session_id", None)
+            if not sid or sid == current_session():
                 return
-            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-            label = Gtk.Label(label=text, wrap=True, xalign=0.0, selectable=True, max_width_chars=60)
-            label.add_css_class("body")
-            frame = Gtk.Frame()
-            inner = Gtk.Box(margin_top=8, margin_bottom=8, margin_start=10, margin_end=10)
-            inner.append(label)
-            frame.set_child(inner)
-            if role == "user":
-                frame.add_css_class("suggested-action")
-                row.set_halign(Gtk.Align.END)
-            else:
-                row.set_halign(Gtk.Align.START)
-            row.append(frame)
-            self.list.append(row)
-            GLib.idle_add(lambda: self.scrolled.set_vadjustment(Gtk.Adjustment(0, 0, 1e9, 0, 0, 0)) or False)
-
-        def on_clear(self, *_):
-            save_history([]); self.hist = []
+            open_session(sid)
+            self.hist = load_history()
             child = self.list.get_first_child()
             while child:
                 nxt = child.get_next_sibling()
                 self.list.remove(child)
                 child = nxt
+            for m in self.hist[-30:]:
+                self.add_bubble(m.get("role", "user"), m.get("content", ""))
+            self.refresh_sessions()
+
+        # ---- chat ----
+        def add_bubble(self, role, text):
+            if not text:
+                return
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            label = Gtk.Label(label=text, wrap=True, xalign=0.0, selectable=True, max_width_chars=64)
+            label.add_css_class("body")
+            frame = Gtk.Box(css_classes=["chat-bubble"], margin_top=2, margin_bottom=2)
+            frame.append(label)
+            if role == "user":
+                frame.add_css_class("user-bubble")
+                row.set_halign(Gtk.Align.END)
+            else:
+                frame.add_css_class("ruby-bubble")
+                row.set_halign(Gtk.Align.START)
+                if text.endswith("…"):
+                    frame.add_css_class("thinking")
+            row.append(frame)
+            self.list.append(row)
+
+        def _clear_list(self):
+            child = self.list.get_first_child()
+            while child:
+                nxt = child.get_next_sibling()
+                self.list.remove(child)
+                child = nxt
+
+        def on_clear(self, *_, save=False):
+            save_history([])
+            self.hist = []
+            self._clear_list()
+            self.refresh_sessions()
 
         def on_send(self, *_):
             text = self.entry.get_text().strip()
@@ -512,26 +740,35 @@ def run_app() -> int:
             self.add_bubble("user", text)
             reply = _handle_command(text)
             if reply is not None:
-                self.add_bubble("assistant", reply); return
+                self.add_bubble("assistant", reply)
+                return
             self.add_bubble("assistant", f"{NAME} is thinking…")
-            # reply asynchronously so the UI stays responsive
             import threading
+
             def work():
-                ans = ask(text, history=self.hist)
+                try:
+                    ans = ask(text, history=self.hist)
+                except Exception as exc:
+                    ans = f"Sorry, something hiccuped ({exc}). Try again."
                 record_turn(text, ans)
                 self.hist = load_history()
+
                 def paint():
-                    # replace the last "thinking" bubble
                     last = self.list.get_last_child()
                     if last:
                         self.list.remove(last)
                     self.add_bubble("assistant", ans)
+                    self.refresh_sessions()
+                    return False
+
                 GLib.idle_add(paint)
+
             threading.Thread(target=work, daemon=True).start()
 
     class ChatApp(Adw.Application):
         def __init__(self):
             super().__init__(application_id="omarchy.ruby-chat")
+
         def do_activate(self, *_):
             self.win = ChatWindow(self)
             self.win.present()

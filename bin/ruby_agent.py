@@ -33,6 +33,10 @@ LOCAL_BIN = str(BIN_DIR)
 
 # Ensure bin on path for module imports
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    import ruby_privacy
+except Exception:
+    ruby_privacy = None
 
 try:
     from ruby_opencode import ask as _ask_opencode
@@ -62,7 +66,7 @@ def _cloud_conf():
         # Backward compatible: CLOUD_PROVIDER=opencode also selects the agent.
         backend = "opencode" if provider == "opencode" else "cloud"
     return {
-        "enabled": c.get("CLOUD_ENABLED", "0").lower() in ("1", "true", "yes", "on"),
+        "enabled": c.get("CLOUD_ENABLED", "0").lower() in ("1", "true", "yes", "on") and (ruby_privacy is None or ruby_privacy.is_allowed("cloud_brain")),
         "backend": backend,
         "provider": provider,
         "key": c.get("CLOUD_API_KEY", ""),
@@ -319,6 +323,67 @@ TOOLS = [
                     "text": {"type": "string", "description": "Notification body."}
                 },
                 "required": ["text"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "generate_image",
+            "description": "Generate an image from a text prompt, save it, and open it in the image viewer. Use when the user asks for an image, picture, photo or drawing.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string", "description": "What the image should show."}
+                },
+                "required": ["prompt"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_document",
+            "description": "Create a PDF or Word document from text, save it, and open it. Use when the user asks to make/write/create a PDF or Word document.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "description": "pdf or docx."},
+                    "title": {"type": "string", "description": "Document title."},
+                    "text": {"type": "string", "description": "Document body text; paragraphs separated by newlines."}
+                },
+                "required": ["kind", "text"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit_document",
+            "description": "Edit an existing PDF or Word document: append text (a new page for PDFs) or replace one text string with another. Saves a new version and opens it.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Path to the .pdf or .docx file."},
+                    "append_text": {"type": "string", "description": "Text to append (optional)."},
+                    "replace_old": {"type": "string", "description": "Existing text to replace (optional)."},
+                    "replace_new": {"type": "string", "description": "Replacement text (optional)."}
+                },
+                "required": ["path"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "send_file",
+            "description": "Open an existing file (image, PDF, document or other) in its default viewer so the user can see it.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path to open."}
+                },
+                "required": ["path"]
             }
         }
     },
@@ -597,6 +662,80 @@ def tool_desktop_context(args):
         ],
         "windows": windows,
     }
+
+
+def _media():
+    import importlib.util as _ilu
+    spec = _ilu.spec_from_file_location(
+        "ruby_media", Path(__file__).resolve().parent / "ruby_media.py")
+    mod = _ilu.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _open_file(path) -> None:
+    try:
+        subprocess.Popen(["xdg-open", str(path)],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def tool_generate_image(args):
+    prompt = str(args.get("prompt") or "").strip()
+    if not prompt:
+        return {"ok": False, "error": "empty prompt"}
+    out = _media().generate_image(prompt)
+    _open_file(out)
+    return {"ok": True, "output": f"Image ready and opened: {out}", "path": str(out)}
+
+
+def tool_create_document(args):
+    kind = str(args.get("kind") or "pdf").lower()
+    title = str(args.get("title") or "").strip()
+    text = str(args.get("text") or "").strip()
+    if not text:
+        return {"ok": False, "error": "empty document text"}
+    media = _media()
+    if kind.startswith("pdf"):
+        out = media.create_pdf(title or text[:48], text)
+    else:
+        out = media.create_docx(title, text.splitlines())
+    _open_file(out)
+    return {"ok": True, "output": f"Document created and opened: {out}", "path": str(out)}
+
+
+def tool_edit_document(args):
+    path = str(args.get("path") or "").strip()
+    if not path:
+        return {"ok": False, "error": "no file path"}
+    media = _media()
+    append = str(args.get("append_text") or "").strip()
+    old = str(args.get("replace_old") or "").strip()
+    new = str(args.get("replace_new") or "").strip()
+    if path.lower().endswith(".pdf"):
+        if not append:
+            return {"ok": False, "error": "PDF edits append text; give append_text"}
+        out = media.append_pdf_text(path, append)
+    elif path.lower().endswith((".docx", ".doc")):
+        out = media.edit_docx(
+            path,
+            append_text=append or None,
+            replace=(old, new) if old else None)
+    else:
+        return {"ok": False, "error": "only .pdf and .docx edits are supported"}
+    _open_file(out)
+    return {"ok": True, "output": f"Edited document saved and opened: {out}", "path": str(out)}
+
+
+def tool_send_file(args):
+    path = str(args.get("path") or "").strip()
+    if not path:
+        return {"ok": False, "error": "no file path"}
+    media = _media().media_for_path(path)
+    _open_file(media["path"])
+    return {"ok": True, "output": f"Opened {media['name']}", "path": media["path"]}
 
 
 def tool_write_note(args):
@@ -984,6 +1123,10 @@ TOOL_IMPL = {
     "run_shell": tool_run_shell,
     "delegate_coding": tool_delegate_coding,
     "write_note": tool_write_note,
+    "generate_image": tool_generate_image,
+    "create_document": tool_create_document,
+    "edit_document": tool_edit_document,
+    "send_file": tool_send_file,
     "notify": tool_notify,
     "clipboard": tool_clipboard,
     "system_control": tool_system_control,
@@ -994,10 +1137,42 @@ TOOL_IMPL = {
 }
 
 
+
+# privacy capability per tool
+TOOL_CAPABILITY = {
+    "search_memory": "memory",
+    "write_note": "memory",
+    "log_car_maintenance": "car_maintenance",
+    "get_calendar": "calendar",
+    "get_canvas": "canvas",
+    "get_weather": "weather",
+    "docker_status": "docker",
+    "docker_restart": "docker",
+    "hyprland_dispatch": "window_control",
+    "hypruse": "window_control",
+    "desktop_context": "screen_capture",
+    "vision_screen": "screen_capture",
+    "run_shell": "shell",
+    "delegate_coding": "delegate_coding",
+    "notify": "notifications",
+    "clipboard": "clipboard",
+    "system_control": "system_control",
+    "timer_reminder": "timers",
+    "web_lookup": "web",
+    "generate_image": "media",
+    "create_document": "media",
+    "edit_document": "media",
+    "send_file": "media",
+}
+
+
 def _exec_tool(name, args):
     fn = TOOL_IMPL.get(name)
     if not fn:
         return {"ok": False, "error": f"unknown tool: {name}"}
+    capability = TOOL_CAPABILITY.get(name)
+    if capability and ruby_privacy is not None and not ruby_privacy.is_allowed(capability):
+        return {"ok": False, "error": f"privacy restricted: {capability} is restricted by the user", "restricted": True}
     try:
         return fn(args or {})
     except Exception as e:

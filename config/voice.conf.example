@@ -85,6 +85,13 @@ ROUTER_MODEL=qwen2.5:1.5b
 RUBY_DJ_MODEL=llama3.2:3b
 RUBY_OLLAMA_BASE_URL=http://127.0.0.1:11435
 
+# Media generation (chat + voice): image backend, first match wins.
+# Leave unset for the offline Pillow artwork fallback.
+#RUBY_IMAGE_API_KEY=
+#RUBY_IMAGE_BASE_URL=https://api.openai.com/v1
+#RUBY_IMAGE_MODEL=gpt-image-1
+#RUBY_SD_URL=http://127.0.0.1:7860
+
 # LLM fallback chain: ruby-inkling -> llama3 -> local voice. Ruby AI stays inkling-first.
 RUBY_LLM_FALLBACK_MODEL=llama3.2:3b
 

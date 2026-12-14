@@ -158,6 +158,31 @@ def _memory_module():
         return None
 
 
+def _media_module():
+    try:
+        spec = importlib.util.spec_from_file_location("ruby_media", HERE / "ruby_media.py")
+        mod = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
+
+
+def _try_media(text: str) -> tuple[str, dict | None] | None:
+    """Media turn (image/doc generation or edit)? Returns (reply, media) or None."""
+    mod = _media_module()
+    if mod is None:
+        return None
+    try:
+        return mod.try_media_turn(text)
+    except Exception as exc:
+        # A media-shaped request that failed should fail friendly, not in chat.
+        if re.search(r"\b(image|picture|photo|drawing|pdf|docx|word document)\b", (text or "").lower()):
+            return (f"Hmm, I hit a snag on that one: {exc}", None)
+        return None
+
+
 # --------------------------------------------------------------------------- #
 SESSIONS_DIR = STATE_DIR / "ruby-chat-sessions"
 CURRENT_FILE = STATE_DIR / "ruby-chat-current"
@@ -681,10 +706,14 @@ def ask(text: str, *, history: list[dict] | None = None, relationship: dict | No
     return ans or "Haha my head just went blank for a sec. Say that again?"
 
 
-def record_turn(user: str, assistant: str) -> None:
+def record_turn(user: str, assistant: str, media: dict | None = None) -> None:
     hist = load_history()
     hist.append({"role": "user", "content": user[:2000], "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
-    hist.append({"role": "assistant", "content": assistant[:2000], "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
+    turn: dict = {"role": "assistant", "content": assistant[:2000],
+                  "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    if media:
+        turn["media"] = {k: media.get(k, "") for k in ("kind", "path", "name")}
+    hist.append(turn)
     save_history(hist)
     rel = load_relationship()
     now = time.strftime("%Y-%m-%dT%H:%M:%S%z")
@@ -824,11 +853,23 @@ def _handle_command(line: str) -> str | None:
         return relationship_block(rel) or "We're just getting started."
     if cmd in ("clear", "reset"):
         save_history([]); return "Chat cleared — but I still remember you."
+    if cmd in ("media", "help"):
+        return ("Things I can make and send:\n"
+                "- generate an image of a red fox in snow\n"
+                "- create a pdf called Study Notes: <the text>\n"
+                "- make a word document called Shopping: Milk, Eggs, Bread\n"
+                "- edit <file path> replace Eggs with Oat milk\n"
+                "- edit <pdf path> add \"<extra page text>\"\n"
+                "- send me <file path>\n"
+                "Images use your RUBY_IMAGE_API_KEY / RUBY_SD_URL if set, "
+                "otherwise I paint a local artwork version offline.")
     return f"Unknown command /{cmd}."
 
 
 def repl() -> None:
-    print(f"{NAME} chat. /remember, /name, /memory, /relationship, /clear, /quit")
+    print(f"{NAME} chat. /remember, /name, /memory, /relationship, /clear, /media, /quit")
+    print("Media: \"generate an image of ...\", \"create a pdf called ...: ...\", "
+          "\"make a word document ...\", \"edit <path> ...\", \"send me <path>\"")
     hist = load_history()
     while True:
         try:
@@ -839,10 +880,19 @@ def repl() -> None:
         if not line:
             continue
         reply = _handle_command(line)
+        media = None
+        was_command = reply is not None
         if reply is None:
-            reply = ask(line, history=hist)
-            record_turn(line, reply)
-            hist = load_history()
+            mt = _try_media(line)
+            if mt is not None:
+                reply, media = mt
+            else:
+                reply = ask(line, history=hist)
+        if not was_command:
+            record_turn(line, reply, media)
+        if media:
+            print(f"[{media.get('kind')}: {media.get('path')}]")
+        hist = load_history()
         print(f"{NAME}: {reply}\n")
 
 
@@ -852,6 +902,14 @@ def main() -> int:
     if argv and argv[0] == "--say":
         text = " ".join(argv[1:])
         hist = load_history()
+        mt = None if text.startswith("/") else _try_media(text)
+        if mt is not None:
+            ans, media = mt
+            record_turn(text, ans, media)
+            print(ans)
+            if media:
+                print(f"[{media.get('kind')}: {media.get('path')}]")
+            return 0
         ans = ask(text, history=hist)
         record_turn(text, ans)
         print(ans)
@@ -1138,7 +1196,7 @@ def run_app() -> int:
             split.set_content(content_page)
 
             for m in self.hist[-30:]:
-                self.add_bubble(m.get("role", "user"), m.get("content", ""))
+                self.add_bubble(m.get("role", "user"), m.get("content", ""), m.get("media"))
             self.refresh_sessions()
             self.refresh_affection()
             self.entry.grab_focus()
@@ -1191,7 +1249,7 @@ def run_app() -> int:
             self.hist = load_history()
             self._clear_list()
             for m in self.hist[-30:]:
-                self.add_bubble(m.get("role", "user"), m.get("content", ""))
+                self.add_bubble(m.get("role", "user"), m.get("content", ""), m.get("media"))
             self.refresh_sessions()
 
         # ---- chat ----
@@ -1341,15 +1399,48 @@ def run_app() -> int:
                 return replies[_next_rot("chat_love_idx", len(replies))]
             return None
 
-        def add_bubble(self, role, text):
-            if not text:
+        def _media_widget(self, media):
+            """Image preview or tap-to-open file chip for a media attachment."""
+            path = str(media.get("path") or "")
+            name = media.get("name") or Path(path).name or "file"
+            if (media.get("kind") == "image" and Path(path).is_file()):
+                try:
+                    pic = Gtk.Picture.for_filename(path)
+                    pic.set_can_shrink(True)
+                    pic.set_size_request(320, 240)
+                    pic.set_content_fit(Gtk.ContentFit.CONTAIN)
+                    return pic
+                except Exception:
+                    pass
+            btn = Gtk.Button(css_classes=["media-file-btn"])
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            box.append(Gtk.Image.new_from_icon_name("document-symbolic"))
+            box.append(Gtk.Label(label=name, ellipsize=2, max_width_chars=34))
+            btn.set_child(box)
+
+            def _open(_b, _p=path):
+                import subprocess as _sp
+                try:
+                    _sp.Popen(["xdg-open", _p], stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+                except Exception:
+                    pass
+
+            btn.connect("clicked", _open)
+            return btn
+
+        def add_bubble(self, role, text, media=None):
+            if not text and not media:
                 return
             self._clear_delivered()
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-            label = Gtk.Label(label=text, wrap=True, xalign=0.0, selectable=True, max_width_chars=44)
-            label.add_css_class("body")
-            frame = Gtk.Box(css_classes=["chat-bubble"])
-            frame.append(label)
+            frame = Gtk.Box(css_classes=["chat-bubble"],
+                            orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            if text:
+                label = Gtk.Label(label=text, wrap=True, xalign=0.0, selectable=True, max_width_chars=44)
+                label.add_css_class("body")
+                frame.append(label)
+            if media:
+                frame.append(self._media_widget(media))
             spinner = Gtk.Box()
             spinner.set_hexpand(True)
             if role == "user":
@@ -1412,6 +1503,41 @@ def run_app() -> int:
                 record_turn(text, local)
                 self.hist = load_history()
                 self.refresh_sessions()
+                return
+
+            # Media generation / editing / sending (images, PDFs, Word docs)
+            if re.search(r"\b(generate|create|make|draw|paint|design|produce|send|share|attach|edit|modify|update)\b", text.lower()):
+                self.add_bubble("assistant", f"{NAME} is making that…")
+                import threading
+
+                def work_media():
+                    try:
+                        mt = _try_media(text)
+                    except Exception as exc:
+                        mt = (f"Hmm, I hit a snag on that one: {exc}", None)
+                    if mt is None:
+                        try:
+                            reply = ask(text, history=self.hist)
+                        except Exception as exc:
+                            reply = f"Sorry, something hiccuped ({exc}). Try again."
+                        media = None
+                    else:
+                        reply, media = mt
+                    record_turn(text, reply, media)
+                    self.hist = load_history()
+
+                    def paint():
+                        last = self.list.get_last_child()
+                        if last:
+                            self.list.remove(last)
+                        self.add_bubble("assistant", reply, media)
+                        self.refresh_affection()
+                        self.refresh_sessions()
+                        return False
+
+                    GLib.idle_add(paint)
+
+                threading.Thread(target=work_media, daemon=True).start()
                 return
 
             # Screen-vision questions (uses ruby_vision.py + vision model)

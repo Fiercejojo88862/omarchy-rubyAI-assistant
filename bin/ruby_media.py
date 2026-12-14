@@ -264,6 +264,10 @@ def edit_docx(path: str | Path, *, append_text: str | None = None,
 # PDFs (pure-Python writer; pypdf for editing existing files)
 # --------------------------------------------------------------------------- #
 def _pdf_escape(text: str) -> str:
+    text = (text.replace("\u2014", "-").replace("\u2013", "-")
+            .replace("\u2018", "'").replace("\u2019", "'")
+            .replace("\u201c", '"').replace("\u201d", '"')
+            .replace("\u2026", "...").replace("\u00d7", "x"))
     return text.replace("\\", r"\\").replace("(", r"\(").replace(")", r"\)")
 
 
@@ -372,6 +376,95 @@ def pdf_text(path: str | Path, max_chars: int = 12000) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# Study guides from quiz HTML
+# --------------------------------------------------------------------------- #
+def parse_quiz_html(path: str | Path) -> list[dict]:
+    """Extract weeks/questions from a quiz-style HTML file (embedded JSON)."""
+    src = Path(path).expanduser()
+    if not src.is_file():
+        raise MediaError(f"I can't find that file: {src}")
+    text = src.read_text(encoding="utf-8", errors="replace")
+    m = re.search(r'<script[^>]*id="quiz-data"[^>]*>(.*?)</script>', text, re.I | re.S)
+    if m:
+        try:
+            data = json.loads(m.group(1))
+            if isinstance(data, list) and data and "questions" in data[0]:
+                return data
+        except Exception:
+            pass
+    # Fallback: any [] JSON blob containing question objects.
+    for blob in re.findall(r"\[.*?\]", text, flags=re.S):
+        try:
+            data = json.loads(blob)
+        except Exception:
+            continue
+        if isinstance(data, list) and data and isinstance(data[0], dict) and "questions" in data[0]:
+            return data
+    raise MediaError("I couldn't find quiz questions in that HTML file.")
+
+
+def make_study_guide(source: str | Path, title: str = "") -> dict:
+    """Build PDF + DOCX study guides from a quiz HTML, in her question style."""
+    weeks = parse_quiz_html(source)
+    src = Path(source).expanduser()
+    doc_title = (title or src.stem.replace("_", " ").replace("-", " ")).strip()
+    paras: list[str] = [doc_title,
+                        f"Generated from {src.name}: {len(weeks)} sections. "
+                        "Answers and explanations are included — try each "
+                        "question before reading its answer."]
+    total = 0
+    for week in weeks:
+        paras.append("")
+        paras.append(str(week.get("title") or week.get("nav") or "Section"))
+        if week.get("topics"):
+            paras.append(f"Topics: {week['topics']}")
+        for idx, q in enumerate(week.get("questions") or [], start=1):
+            total += 1
+            paras.append("")
+            paras.append(f"Q{total}. {q.get('q', '').strip()}")
+            if q.get("code"):
+                paras.extend(str(q["code"]).splitlines())
+            choices = q.get("choices") or []
+            correct = set(q.get("correct") or [])
+            for ci, choice in enumerate(choices):
+                mark = " <-- correct" if ci in correct else ""
+                paras.append(f"{chr(65 + ci)}. {choice}{mark}")
+            if q.get("explanation"):
+                paras.append(f"Why: {q['explanation']}")
+    body = "\n".join(paras)
+    pdf = create_pdf(doc_title, "\n".join(paras[1:]))
+    docx = create_docx(doc_title, paras)
+    return {"pdf": pdf, "docx": docx, "weeks": len(weeks), "questions": total,
+            "title": doc_title, "source": str(src)}
+
+
+def find_study_file() -> Path | None:
+    """Newest study-guide-like file under the usual folders."""
+    roots = [Path.home() / "Documents", Path.home() / "Downloads", Path.home() / "Work"]
+    cands: list[Path] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for pat in ("*study*guide*", "*Study*Guide*"):
+            cands.extend(root.rglob(pat))
+    files = [c for c in cands if c.is_file()
+             and c.suffix.lower() in (".html", ".htm", ".pdf", ".docx", ".txt")
+             and not c.name.startswith(".")]
+    if not files:
+        return None
+    return max(files, key=lambda c: c.stat().st_mtime)
+
+
+def _path_in(text: str) -> Path | None:
+    toks = re.findall(r"[^\s\"']+?\.(?:html?|pdf|docx|txt)\b", text or "", re.I)
+    for tok in sorted(toks, key=len, reverse=True):
+        p = Path(tok).expanduser()
+        if p.is_file():
+            return p
+    return None
+
+
+# --------------------------------------------------------------------------- #
 # Intent parsing for chat/voice turns
 # --------------------------------------------------------------------------- #
 _IMG_RE = re.compile(
@@ -400,12 +493,45 @@ def media_for_path(raw: str) -> dict | None:
     return {"kind": kind, "path": str(p), "name": p.name}
 
 
-def try_media_turn(text: str) -> tuple[str, dict | None] | None:
+def try_media_turn(text: str, context: str = "") -> tuple[str, dict | None] | None:
     """Handle a media request in plain language. None = not a media turn."""
     t = (text or "").strip()
     if not t:
         return None
     low = t.lower()
+    full = t + "\n" + (context or "")
+
+    # Study guides: build one from a quiz file, or send the newest existing one.
+    if "study guide" in low:
+        wants_make = bool(re.search(
+            r"\b(generate|create|make|build|write|based on|based off|from)\b", low))
+        src = _path_in(t) or _path_in(full)
+        if src is None:
+            src = find_study_file()
+        if src is None:
+            return ("I want to, but I can't find a study guide or quiz file on "
+                    "here. Give me its path — like: make a study guide from "
+                    "~/Documents/.../quiz.html — and I'll build it and attach "
+                    "it right here.", None)
+        if src.suffix.lower() in (".html", ".htm"):
+            guide = make_study_guide(src)
+            pdf = guide["pdf"]
+            return (f"Okay, done for real this time — I built your study guide "
+                    f"from {src.name}: {guide['questions']} questions across "
+                    f"{guide['weeks']} sections, in her question style, with "
+                    f"answers and explanations. PDF is attached below, and the "
+                    f"Word version is saved as {guide['docx'].name}.",
+                    {"kind": "file", "path": str(pdf), "name": pdf.name})
+        if not wants_make:
+            media = media_for_path(str(src))
+            return (f"Here's {src.name} — tap it to open.", media)
+        if src.suffix.lower() == ".txt":
+            text_body = src.read_text(encoding="utf-8", errors="replace")
+            out = create_pdf(src.stem.replace("_", " "), text_body)
+            return (f"Made a PDF version of {src.name} and attached it below.",
+                    {"kind": "file", "path": str(out), "name": out.name})
+        media = media_for_path(str(src))
+        return (f"Here's {src.name} — tap it to open.", media)
 
     m = _SEND_RE.match(t)
     if m and (" " in m.group(1).strip() or "." in m.group(1)):

@@ -54,6 +54,9 @@ CHAT_SYSTEM = (
     "- You always talk TO him, as \"you\" and \"I\". Never about him in the third person.\n"
     "- You never write lists, headings, bullets, numbered items, or label lines like \"Fact 1:\" or \"Note:\".\n"
     "- You never announce what you're doing, never restate his message, never summarize the conversation.\n"
+    "- You cannot send links, files or emails and you never write placeholders like \"[insert link]\". "
+    "If he asks for a file and nothing is attached here, say you don't have it and ask for its path — "
+    "real attachments are made by your media tools, never by your words.\n"
     "Examples of your voice:\n"
     "Sup Ruby -> Heyy, there you are. I was starting to think you forgot about me.\n"
     "I'm bored while studying -> Ugh, join the club. Want to do twenty minutes on, twenty off? "
@@ -169,16 +172,28 @@ def _media_module():
         return None
 
 
-def _try_media(text: str) -> tuple[str, dict | None] | None:
+def _try_media(text: str, history: list[dict] | None = None) -> tuple[str, dict | None] | None:
     """Media turn (image/doc generation or edit)? Returns (reply, media) or None."""
     mod = _media_module()
     if mod is None:
         return None
+    # Paths the user mentioned earlier in this chat (e.g. a quiz HTML file)
+    # count as context for requests like "make a study guide from it".
+    context = ""
+    if history:
+        seen = []
+        for m in reversed(history):
+            c = str(m.get("content") or "")
+            if m.get("role") == "user" and re.search(r"\S+\.(?:html?|pdf|docx|txt)\b", c):
+                seen.append(c)
+            if len(seen) >= 3:
+                break
+        context = "\n".join(reversed(seen))
     try:
-        return mod.try_media_turn(text)
+        return mod.try_media_turn(text, context)
     except Exception as exc:
         # A media-shaped request that failed should fail friendly, not in chat.
-        if re.search(r"\b(image|picture|photo|drawing|pdf|docx|word document)\b", (text or "").lower()):
+        if re.search(r"\b(image|picture|photo|drawing|pdf|docx|word document|study guide)\b", (text or "").lower()):
             return (f"Hmm, I hit a snag on that one: {exc}", None)
         return None
 
@@ -565,6 +580,25 @@ def _looks_like_notes(text: str) -> bool:
     return False
 
 
+_FALSE_SEND_RE = re.compile(
+    r"\[insert[^\]]*\]"
+    r"|attached to (?:this|the) (?:text|message|email|chat)"
+    r"|\b(?:i'?ll|i will) send\b.{0,50}\bemail\b"
+    r"|\b(?:sent|emailed)\b.{0,40}\bemail\b"
+    r"|\bhere'?s (?:the|your) (?:link|file|attachment)\b"
+    r"|\bi'?ve (?:attached|sent|emailed)\b",
+    re.I)
+
+
+def _false_send(text: str) -> bool:
+    """True if a plain chat reply claims a file/link/email was sent.
+
+    Chat replies carry no attachments, so any such claim is hallucinated —
+    the media path attaches real files, the LLM path must never pretend to.
+    """
+    return bool(_FALSE_SEND_RE.search(text or ""))
+
+
 def _clean_reply(text: str) -> str:
     """Hard guarantee the spoken reply has no protocol noise / meta reasoning."""
     raw = (text or "").strip()
@@ -586,7 +620,8 @@ def _clean_reply(text: str) -> str:
             "answer:", "starts with", "spoken reply", "never add anything", "think silently",
             "output only", "final line", "system prompt", "<reply>", "</reply>",
             "stable facts", "can be extracted", "facts about the user", "nothing to extract",
-            "too brief to extract", "wait for a more detailed response")
+            "too brief to extract", "wait for a more detailed response",
+            "[insert", "insert link", "placeholder")
     kept = []
     for ln in lines:
         t = ln.strip()
@@ -690,7 +725,9 @@ def ask(text: str, *, history: list[dict] | None = None, relationship: dict | No
     # Old note-style replies must never come back as examples to copy.
     messages += [m for m in hist[-MAX_TURNS:]
                  if m.get("role") in ("user", "assistant")
-                 and not (m.get("role") == "assistant" and _looks_like_notes(m.get("content", "")))]
+                 and not (m.get("role") == "assistant"
+                          and (_looks_like_notes(m.get("content", ""))
+                               or _false_send(m.get("content", ""))))]
     messages.append({"role": "user", "content": text})
     ans = _llm(messages)
     if not ans:
@@ -703,6 +740,12 @@ def ask(text: str, *, history: list[dict] | None = None, relationship: dict | No
             "\n\nReply like a person texting right now. One or two sentences, "
             "talk to him as 'you', no labels, no notes, no summary.")
         ans = _llm(retry)
+    if ans and _false_send(ans):
+        # Never let chat pretend a file/link/email was sent — only the media
+        # path can attach things, and it did not produce this reply.
+        return ("Hold on — I didn't actually attach or send anything there, sorry. "
+                "Give me the file path and say \"make a study guide from <path>\" "
+                "or \"send me <path>\" and I'll build it and attach it right here in the chat.")
     return ans or "Haha my head just went blank for a sec. Say that again?"
 
 
@@ -883,7 +926,7 @@ def repl() -> None:
         media = None
         was_command = reply is not None
         if reply is None:
-            mt = _try_media(line)
+            mt = _try_media(line, hist)
             if mt is not None:
                 reply, media = mt
             else:
@@ -902,7 +945,7 @@ def main() -> int:
     if argv and argv[0] == "--say":
         text = " ".join(argv[1:])
         hist = load_history()
-        mt = None if text.startswith("/") else _try_media(text)
+        mt = None if text.startswith("/") else _try_media(text, hist)
         if mt is not None:
             ans, media = mt
             record_turn(text, ans, media)
@@ -1512,7 +1555,7 @@ def run_app() -> int:
 
                 def work_media():
                     try:
-                        mt = _try_media(text)
+                        mt = _try_media(text, self.hist)
                     except Exception as exc:
                         mt = (f"Hmm, I hit a snag on that one: {exc}", None)
                     if mt is None:

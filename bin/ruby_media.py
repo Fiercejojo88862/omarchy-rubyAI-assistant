@@ -12,8 +12,9 @@ gracefully on a stock system Python:
 * PDFs — pure-Python PDF writer for creation; pypdf (if installed) for
   appending pages to and extracting text from existing files.
 
-Outputs land in $XDG_DATA_HOME/voice-assistant/media (or
-~/.local/share/voice-assistant/media).
+Outputs land in ~/Documents/Ruby Media/ (override with RUBY_MEDIA_DIR),
+organized by type: Images/, PDFs/, Word Documents/, Files/.
+``send me <path>`` still references the original file where it lives.
 """
 from __future__ import annotations
 
@@ -24,6 +25,7 @@ import json
 import os
 import random
 import re
+import shutil
 import textwrap
 import time
 import urllib.request
@@ -31,17 +33,64 @@ import zipfile
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
-DATA_DIR = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share")) / "voice-assistant"
-MEDIA_DIR = DATA_DIR / "media"
+MEDIA_ROOT = Path(os.environ.get("RUBY_MEDIA_DIR") or (Path.home() / "Documents" / "Ruby Media"))
+# Legacy location (pre-Ruby-Media folder); kept only for reference/migration.
+LEGACY_MEDIA_DIR = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share")) / "voice-assistant" / "media"
+
+SUBDIRS = {
+    "image": "Images",
+    "pdf": "PDFs",
+    "docx": "Word Documents",
+    "file": "Files",
+}
+_EXT_KIND = {
+    ".png": "image", ".jpg": "image", ".jpeg": "image", ".gif": "image", ".webp": "image",
+    ".pdf": "pdf",
+    ".docx": "docx", ".doc": "docx",
+}
+
+
+def kind_for_path(path: str | Path) -> str:
+    return _EXT_KIND.get(Path(path).suffix.lower(), "file")
 
 
 class MediaError(RuntimeError):
     pass
 
 
-def media_dir() -> Path:
-    MEDIA_DIR.mkdir(parents=True, exist_ok=True)
-    return MEDIA_DIR
+def media_dir(kind: str = "file") -> Path:
+    """The subfolder for a media kind, created on demand."""
+    sub = MEDIA_ROOT / SUBDIRS.get(kind, SUBDIRS["file"])
+    sub.mkdir(parents=True, exist_ok=True)
+    return sub
+
+
+def ensure_media_root() -> Path:
+    MEDIA_ROOT.mkdir(parents=True, exist_ok=True)
+    for name in SUBDIRS.values():
+        (MEDIA_ROOT / name).mkdir(parents=True, exist_ok=True)
+    return MEDIA_ROOT
+
+
+def migrate_legacy_media() -> dict:
+    """Copy anything generated into the old flat media dir into Ruby Media/.
+
+    Copies (does not move) so paths already attached in chat history keep
+    working. Returns per-kind counts.
+    """
+    counts = {"image": 0, "pdf": 0, "docx": 0, "file": 0}
+    if not LEGACY_MEDIA_DIR.is_dir():
+        return counts
+    for src in sorted(LEGACY_MEDIA_DIR.iterdir()):
+        if not src.is_file():
+            continue
+        kind = kind_for_path(src)
+        dest = media_dir(kind) / src.name
+        if dest.exists():
+            continue
+        shutil.copy2(src, dest)
+        counts[kind] += 1
+    return counts
 
 
 def _stamp() -> str:
@@ -171,7 +220,7 @@ def generate_image(prompt: str) -> Path:
     prompt = (prompt or "").strip()
     if not prompt:
         raise MediaError("Tell me what the image should show.")
-    out = media_dir() / f"{_stamp()}-{_slug(prompt)}.png"
+    out = media_dir("image") / f"{_stamp()}-{_slug(prompt)}.png"
     errors = []
     for backend in (_image_via_api, _image_via_sd):
         try:
@@ -223,7 +272,7 @@ def create_docx(title: str, paragraphs: list[str]) -> Path:
         paras = [title.strip()] + paras
     if not paras:
         raise MediaError("Give me some text for the document.")
-    out = media_dir() / f"{_stamp()}-{_slug(title or paras[0])}.docx"
+    out = media_dir("docx") / f"{_stamp()}-{_slug(title or paras[0])}.docx"
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("[Content_Types].xml", _CONTENT_TYPES)
         z.writestr("_rels/.rels", _RELS)
@@ -253,7 +302,7 @@ def edit_docx(path: str | Path, *, append_text: str | None = None,
         add = "".join(_docx_paragraph(ln) for ln in append_text.splitlines() if ln.strip())
         xml = xml.replace("</w:body>", add + "</w:body>", 1)
     files["word/document.xml"] = xml.encode("utf-8")
-    out = media_dir() / f"{_stamp()}-{_slug(src.stem)}-edited.docx"
+    out = media_dir("docx") / f"{_stamp()}-{_slug(src.stem)}-edited.docx"
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         for name, data in files.items():
             z.writestr(name, data)
@@ -332,7 +381,7 @@ def create_pdf(title: str, text: str) -> Path:
     body = "\n".join(x for x in [title.strip(), "", text.strip()] if x != "")
     if not body.strip():
         raise MediaError("Give me some text for the PDF.")
-    out = media_dir() / f"{_stamp()}-{_slug(title or text[:40])}.pdf"
+    out = media_dir("pdf") / f"{_stamp()}-{_slug(title or text[:40])}.pdf"
     out.write_bytes(_pdf_bytes(_wrap(body)))
     return out
 
@@ -359,7 +408,7 @@ def append_pdf_text(path: str | Path, text: str) -> Path:
     extra = pypdf.PdfReader(io.BytesIO(_pdf_bytes(_wrap(text))))
     for page in extra.pages:
         writer.add_page(page)
-    out = media_dir() / f"{_stamp()}-{_slug(src.stem)}-edited.pdf"
+    out = media_dir("pdf") / f"{_stamp()}-{_slug(src.stem)}-edited.pdf"
     with out.open("wb") as fh:
         writer.write(fh)
     return out

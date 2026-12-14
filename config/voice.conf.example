@@ -86,6 +86,8 @@ RUBY_DJ_MODEL=llama3.2:3b
 RUBY_OLLAMA_BASE_URL=http://127.0.0.1:11435
 
 # Media generation (chat + voice): image backend, first match wins.
+# Generated files land in ~/Documents/Ruby Media/{Images,PDFs,Word Documents,Files}.
+#RUBY_MEDIA_DIR=~/Documents/Ruby Media
 # Leave unset for the offline Pillow artwork fallback.
 #RUBY_IMAGE_API_KEY=
 #RUBY_IMAGE_BASE_URL=https://api.openai.com/v1

@@ -905,7 +905,9 @@ def _handle_command(line: str) -> str | None:
                 "- edit <pdf path> add \"<extra page text>\"\n"
                 "- send me <file path>\n"
                 "Images use your RUBY_IMAGE_API_KEY / RUBY_SD_URL if set, "
-                "otherwise I paint a local artwork version offline.")
+                "otherwise I paint a local artwork version offline. "
+                "Everything I generate lands in ~/Documents/Ruby Media/ "
+                "(Images, PDFs, Word Documents).")
     return f"Unknown command /{cmd}."
 
 
